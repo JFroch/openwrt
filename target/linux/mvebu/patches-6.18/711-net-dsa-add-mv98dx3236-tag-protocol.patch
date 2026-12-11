@@ -1,0 +1,52 @@
+From: Jan Froch <jan@froch.eu>
+Subject: net: dsa: add tag protocol for Marvell Prestera 98DX3236
+
+Add DSA_TAG_PROTO_MV98DX3236 for the 8 byte DSA tag of the Marvell Prestera
+98DX3236 (Armada XP CPU with integrated switch).
+
+Signed-off-by: Jan Froch <jan@froch.eu>
+---
+--- a/include/net/dsa.h
++++ b/include/net/dsa.h
+@@ -60,6 +60,7 @@ struct tc_action;
+ #define DSA_TAG_PROTO_YT921X_VALUE		32
+ #define DSA_TAG_PROTO_YT922X_VALUE		33
+ #define DSA_TAG_PROTO_YT922X_4B_VALUE		34
++#define DSA_TAG_PROTO_MV98DX3236_VALUE		37
+ 
+ enum dsa_tag_protocol {
+ 	DSA_TAG_PROTO_NONE		= DSA_TAG_PROTO_NONE_VALUE,
+@@ -97,6 +98,7 @@ enum dsa_tag_protocol {
+ 	DSA_TAG_PROTO_YT921X		= DSA_TAG_PROTO_YT921X_VALUE,
+ 	DSA_TAG_PROTO_YT922X		= DSA_TAG_PROTO_YT922X_VALUE,
+ 	DSA_TAG_PROTO_YT922X_4B		= DSA_TAG_PROTO_YT922X_4B_VALUE,
++	DSA_TAG_PROTO_MV98DX3236		= DSA_TAG_PROTO_MV98DX3236_VALUE,
+ };
+ 
+ struct dsa_switch;
+--- a/net/dsa/Kconfig
++++ b/net/dsa/Kconfig
+@@ -186,6 +186,13 @@ config NET_DSA_TAG_SJA1105
+ 	  is only for link-local traffic) as well as non-native tagging (based
+ 	  on a custom 802.1Q VLAN header) are available.
+ 
++config NET_DSA_TAG_MV98DX3236
++	tristate "Tag driver for Marvell Prestera 98DX3236 switches"
++	help
++	  Say Y or M if you want to enable support for the 8 byte DSA tag
++	  of the Marvell Prestera 98DX3236 (Armada XP CPU with integrated
++	  switch).
++
+ config NET_DSA_TAG_TRAILER
+ 	tristate "Tag driver for switches using a trailer tag"
+ 	help
+--- a/net/dsa/Makefile
++++ b/net/dsa/Makefile
+@@ -38,6 +38,7 @@ obj-$(CONFIG_NET_DSA_TAG_RTL4_A) += tag_
+ obj-$(CONFIG_NET_DSA_TAG_RTL8_4) += tag_rtl8_4.o
+ obj-$(CONFIG_NET_DSA_TAG_RZN1_A5PSW) += tag_rzn1_a5psw.o
+ obj-$(CONFIG_NET_DSA_TAG_SJA1105) += tag_sja1105.o
++obj-$(CONFIG_NET_DSA_TAG_MV98DX3236) += tag_mv98dx3236.o
+ obj-$(CONFIG_NET_DSA_TAG_TRAILER) += tag_trailer.o
+ obj-$(CONFIG_NET_DSA_TAG_VSC73XX_8021Q) += tag_vsc73xx_8021q.o
+ obj-$(CONFIG_NET_DSA_TAG_XRS700X) += tag_xrs700x.o
