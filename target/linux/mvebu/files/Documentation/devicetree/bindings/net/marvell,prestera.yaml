@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/marvell,prestera.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Marvell Prestera switch family
+
+maintainers:
+  - Miquel Raynal <miquel.raynal@bootlin.com>
+
+description: |
+  The memory mapped members (98DX3236 family) integrate the packet processor
+  with an ARM CPU. Linux drives them as a DSA switch: the CPU port is the
+  SDMA interface of the packet processor (marvell,98dx3236-cpu-eth), the
+  front ports are described in an ethernet-ports node, and the two SMI
+  (MDIO) masters of the packet processor in mdio0 and mdio1 subnodes.
+
+properties:
+  compatible:
+    oneOf:
+      - items:
+          - enum:
+              - marvell,prestera-98dx3236
+              - marvell,prestera-98dx3336
+              - marvell,prestera-98dx4251
+          - const: marvell,prestera
+      - enum:
+          - pci11ab,c804
+          - pci11ab,c80c
+          - pci11ab,cc1e
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 3
+
+  dfx:
+    description: Reference to the DFX Server bus node.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  nvmem-cells: true
+
+  nvmem-cell-names: true
+
+  ethernet-ports:
+    type: object
+    description:
+      DSA ports of the memory mapped switches (see
+      Documentation/devicetree/bindings/net/dsa/dsa.yaml).
+    properties:
+      "#address-cells":
+        const: 1
+      "#size-cells":
+        const: 0
+    patternProperties:
+      "^(ethernet-)?port@[0-9a-f]+$":
+        type: object
+        description:
+          Front port (reg = port number of the packet processor, 0-27) or
+          CPU port (reg = 63).
+        $ref: /schemas/net/dsa/dsa-port.yaml#
+        unevaluatedProperties: false
+        allOf:
+          - $ref: /schemas/phy/phy-common-props.yaml#
+        properties:
+          marvell,mac:
+            description:
+              Number of the port MAC (and with it the SERDES lane) the port
+              is wired to, if it differs from the port number. On the
+              98DX3236 the 10G capable ports 24-27 can use the MACs 24-28
+              depending on the board.
+            $ref: /schemas/types.yaml#/definitions/uint32
+            minimum: 24
+            maximum: 28
+    additionalProperties: false
+
+patternProperties:
+  "^mdio[01]$":
+    description: SMI (MDIO) master 0 or 1 of the packet processor.
+    $ref: /schemas/net/mdio.yaml#
+    unevaluatedProperties: false
+
+if:
+  properties:
+    compatible:
+      contains:
+        const: marvell,prestera
+
+# Memory mapped AlleyCat3 family
+then:
+  properties:
+    nvmem-cells: false
+    nvmem-cell-names: false
+  required:
+    - interrupts
+
+# PCI Aldrin family
+else:
+  properties:
+    interrupts: false
+    dfx: false
+    ethernet-ports: false
+
+required:
+  - compatible
+  - reg
+
+# Ports can also be described
+additionalProperties:
+  type: object
+
+examples:
+  - |
+    packet-processor@0 {
+        compatible = "marvell,prestera-98dx3236", "marvell,prestera";
+        reg = <0 0x4000000>;
+        interrupts = <33>, <34>, <35>;
+        dfx = <&dfx>;
+    };
+
+  - |
+    #include <dt-bindings/leds/common.h>
+    #include <dt-bindings/phy/phy.h>
+
+    packet-processor@0 {
+        compatible = "marvell,prestera-98dx3236", "marvell,prestera";
+        reg = <0 0x4000000>;
+        interrupts = <33>, <34>, <35>;
+        dfx = <&dfx>;
+
+        mdio0 {
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            phy0: ethernet-phy@0 {
+                reg = <0>;
+            };
+        };
+
+        ethernet-ports {
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            ethernet-port@0 {
+                reg = <0>;
+                label = "p1";
+                phy-handle = <&phy0>;
+                phy-mode = "qsgmii";
+
+                leds {
+                    #address-cells = <1>;
+                    #size-cells = <0>;
+
+                    /* position on the LED stream of the packet processor */
+                    led@17 {
+                        reg = <23>;
+                        function = LED_FUNCTION_LAN;
+                    };
+                };
+            };
+
+            ethernet-port@19 {
+                reg = <25>;
+                label = "sfpplus2";
+                marvell,mac = <28>;
+                phy-mode = "10gbase-r";
+                managed = "in-band-status";
+                sfp = <&sfp2>;
+                rx-polarity = <PHY_POL_INVERT>;
+            };
+
+            ethernet-port@3f {
+                reg = <63>;
+                ethernet = <&cpu_eth>;
+                phy-mode = "internal";
+
+                fixed-link {
+                    speed = <1000>;
+                    full-duplex;
+                };
+            };
+        };
+    };
+
+  - |
+    pcie@0 {
+        #address-cells = <3>;
+        #size-cells = <2>;
+        ranges = <0x02000000 0x0 0x100000 0x10000000 0x0 0x0>;
+        reg = <0x0 0x1000>;
+        device_type = "pci";
+
+        switch@0,0 {
+            reg = <0x0 0x0 0x0 0x0 0x0>;
+            compatible = "pci11ab,c80c";
+            nvmem-cells = <&mac_address 0>;
+            nvmem-cell-names = "mac-address";
+        };
+    };

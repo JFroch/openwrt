@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config NET_DSA_MV98DX3236
+	tristate "Marvell Prestera 98DX3236 switch support"
+	depends on NET_DSA && OF
+	select NET_DSA_TAG_MV98DX3236
+	select FIXED_PHY
+	select PHY_COMMON_PROPS
+	help
+	  This driver supports the packet processor of the Marvell Prestera
+	  98DX3236 (Armada XP CPU with integrated switch), used for example
+	  in MikroTik CRS3xx switches. The CPU port is provided by the
+	  MV98DX3236_CPU_ETH conduit driver.
