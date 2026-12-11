@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/gpio/mikrotik,crs3xx-shift-register.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MikroTik CRS3xx SPI shift register chain
+
+maintainers:
+  - Jan Froch
+
+description: |
+  MikroTik CRS3xx switches drive SFP control and status lines through a
+  chain of 74HC595 style output registers and parallel-in shift registers
+  on one SPI chip select. Every transfer shifts the outputs out and the
+  inputs in at the same time; the rising edge of the chip select latches
+  the outputs.
+
+  With n registers, GPIO lines 0 to 8n-1 are outputs and 8n to 16n-1 are
+  inputs.
+
+allOf:
+  - $ref: /schemas/spi/spi-peripheral-props.yaml#
+
+properties:
+  compatible:
+    const: mikrotik,crs3xx-shift-register
+
+  reg:
+    maxItems: 1
+
+  gpio-controller: true
+
+  "#gpio-cells":
+    const: 2
+
+  registers-number:
+    description: Number of 8 bit output registers (and input registers).
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 4
+    default: 1
+
+  spi-max-frequency: true
+
+  spi-cpol: true
+
+  spi-cpha: true
+
+required:
+  - compatible
+  - reg
+  - gpio-controller
+  - "#gpio-cells"
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    spi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        gpio@1 {
+            compatible = "mikrotik,crs3xx-shift-register";
+            reg = <1>;
+            registers-number = <2>;
+            gpio-controller;
+            #gpio-cells = <2>;
+            spi-max-frequency = <1000000>;
+            spi-cpol;
+            spi-cpha;
+        };
+    };

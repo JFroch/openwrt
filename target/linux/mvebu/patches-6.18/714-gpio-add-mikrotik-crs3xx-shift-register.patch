@@ -1,0 +1,34 @@
+From: Jan Froch <jan@froch.eu>
+Subject: gpio: add MikroTik CRS3xx shift register driver
+
+Hook up the driver for the SPI output/input shift register pair of the
+MikroTik CRS3xx switches.
+
+Signed-off-by: Jan Froch <jan@froch.eu>
+---
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -1884,6 +1884,13 @@ config GPIO_74X164
+ 	  shift registers. This driver can be used to provide access
+ 	  to more GPIO outputs.
+ 
++config GPIO_MIKROTIK_SR
++	tristate "MikroTik CRS3xx SPI shift register"
++	depends on SPI_MASTER
++	help
++	  Driver for the output/input shift register pair on one SPI chip
++	  select found on MikroTik CRS3xx switches (SFP control and status).
++
+ config GPIO_MAX3191X
+ 	tristate "Maxim MAX3191x industrial serializer"
+ 	select CRC8
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -27,6 +27,7 @@ obj-$(CONFIG_GPIO_104_DIO_48E)		+= gpio-
+ obj-$(CONFIG_GPIO_104_IDI_48)		+= gpio-104-idi-48.o
+ obj-$(CONFIG_GPIO_104_IDIO_16)		+= gpio-104-idio-16.o
+ obj-$(CONFIG_GPIO_74X164)		+= gpio-74x164.o
++obj-$(CONFIG_GPIO_MIKROTIK_SR)		+= gpio-mikrotik-sr.o
+ obj-$(CONFIG_GPIO_74XX_MMIO)		+= gpio-74xx-mmio.o
+ obj-$(CONFIG_GPIO_ADNP)			+= gpio-adnp.o
+ obj-$(CONFIG_GPIO_ADP5520)		+= gpio-adp5520.o
