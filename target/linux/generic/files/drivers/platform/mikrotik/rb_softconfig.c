@@ -57,7 +57,7 @@
 
 #include "routerboot.h"
 
-#define RB_SOFTCONFIG_VER		"0.06"
+#define RB_SOFTCONFIG_VER		"0.07"
 #define RB_SC_PR_PFX			"[rb_softconfig] "
 
 #define RB_SC_HAS_WRITE_SUPPORT	true
@@ -75,6 +75,7 @@
 #define RB_SCID_CPU_FREQ_IDX		0x0C	// u32*1
 #define RB_SCID_BOOTER			0x0D	// u32*1
 #define RB_SCID_SILENT_BOOT		0x0F	// u32*1
+#define RB_SCID_BOOT_OS			0x1E	// u32*1
 #define RB_SCID_PREBOOT_ETHERBOOT	0x24	// u32*1
 #define RB_SCID_PREBOOT_ETHERBOOT_SERVER	0x25	// __be32*1
 /*
@@ -336,6 +337,15 @@ static struct sc_boolts const sc_silent_boot = {
 	.strtrue = "on",
 };
 
+/*
+ * Devices with MikroTik SwOS next to the main firmware (e.g. CRS3xx): 0 boots
+ * the "firmware" partition (RouterOS or OpenWrt), 1 the "SwOS" partition.
+ */
+static struct sc_boolts const sc_boot_os = {
+	.strfalse = "firmware",
+	.strtrue = "swos",
+};
+
 #define SC_TAG_SHOW_STORE_U32TVS_FUNCS(_name)		\
 static ssize_t sc_tag_show_##_name(const u8 *pld, u16 pld_len, char *buf)	\
 {										\
@@ -363,6 +373,26 @@ SC_TAG_SHOW_STORE_BOOLTS_FUNCS(cpumode)
 SC_TAG_SHOW_STORE_BOOLTS_FUNCS(bootproto)
 SC_TAG_SHOW_STORE_BOOLTS_FUNCS(booter)
 SC_TAG_SHOW_STORE_BOOLTS_FUNCS(silent_boot)
+
+static ssize_t sc_tag_show_boot_os(const u8 *pld, u16 pld_len, char *buf)
+{
+	return sc_tag_show_boolts(pld, pld_len, buf, &sc_boot_os);
+}
+
+/* refuse to select SwOS on devices that have none */
+static ssize_t sc_tag_store_boot_os(const u8 *pld, u16 pld_len, const char *buf, size_t count)
+{
+	struct mtd_info *mtd;
+
+	if (sysfs_streq(buf, sc_boot_os.strtrue)) {
+		mtd = get_mtd_device_nm("SwOS");
+		if (IS_ERR(mtd))
+			return -ENODEV;
+		put_mtd_device(mtd);
+	}
+
+	return sc_tag_store_boolts(pld, pld_len, buf, count, &sc_boot_os);
+}
 
 static ssize_t sc_tag_show_bootdelays(const u8 *pld, u16 pld_len, char *buf)
 {
@@ -633,6 +663,11 @@ static struct sc_attr {
 		.tshow = sc_tag_show_silent_boot,
 		.tstore = sc_tag_store_silent_boot,
 		.kattr = __ATTR(silent_boot, RB_SC_RMODE|RB_SC_WMODE, sc_attr_show, sc_attr_store),
+	}, {
+		.tag_id = RB_SCID_BOOT_OS,
+		.tshow = sc_tag_show_boot_os,
+		.tstore = sc_tag_store_boot_os,
+		.kattr = __ATTR(boot_os, RB_SC_RMODE|RB_SC_WMODE, sc_attr_show, sc_attr_store),
 	}, {
 		.tag_id = RB_SCID_PREBOOT_ETHERBOOT,
 		.tshow = sc_tag_show_preboot_etherboot,
