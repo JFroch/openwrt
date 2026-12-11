@@ -1,0 +1,36 @@
+From: Jan Froch <jan@froch.eu>
+Subject: thermal: add Marvell Prestera 98DX3236 temperature sensor driver
+
+Hook up the driver for the die temperature sensor of the 98DX3236, read
+from its DFX server.
+
+Signed-off-by: Jan Froch <jan@froch.eu>
+---
+--- a/drivers/thermal/Kconfig
++++ b/drivers/thermal/Kconfig
+@@ -407,6 +407,15 @@ config ARMADA_THERMAL
+ 	  Enable this option if you want to have support for thermal management
+ 	  controller present in Marvell EBU Armada SoCs (370,375,XP,38x,7K,8K).
+ 
++config MV98DX3236_THERMAL
++	tristate "Marvell Prestera 98DX3236 die temperature sensor"
++	depends on ARCH_MVEBU || COMPILE_TEST
++	depends on HAS_IOMEM
++	depends on OF
++	help
++	  Enable the die temperature sensor of the Marvell Prestera 98DX3236
++	  (Armada XP CPU with integrated switch), read from its DFX server.
++
+ config DA9062_THERMAL
+ 	tristate "DA9062/DA9061 Dialog Semiconductor thermal driver"
+ 	depends on MFD_DA9062 || COMPILE_TEST
+--- a/drivers/thermal/Makefile
++++ b/drivers/thermal/Makefile
+@@ -48,6 +48,7 @@ obj-y				+= samsung/
+ obj-$(CONFIG_DOVE_THERMAL)	+= dove_thermal.o
+ obj-$(CONFIG_DB8500_THERMAL)	+= db8500_thermal.o
+ obj-$(CONFIG_ARMADA_THERMAL)	+= armada_thermal.o
++obj-$(CONFIG_MV98DX3236_THERMAL)	+= mv98dx3236-thermal.o
+ obj-$(CONFIG_IMX_THERMAL)	+= imx_thermal.o
+ obj-$(CONFIG_IMX_SC_THERMAL)	+= imx_sc_thermal.o
+ obj-$(CONFIG_IMX8MM_THERMAL)	+= imx8mm_thermal.o

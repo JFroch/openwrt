@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/marvell,98dx3236-thermal.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Marvell Prestera 98DX3236 die temperature sensor
+
+maintainers:
+  - Jan Froch
+
+description:
+  The 98DX3236 integrates the packet processor and the ARM CPU on one die.
+  Its temperature sensor is read from the DFX server of the packet
+  processor.
+
+allOf:
+  - $ref: thermal-sensor.yaml#
+
+properties:
+  compatible:
+    const: marvell,98dx3236-thermal
+
+  reg:
+    maxItems: 1
+
+  "#thermal-sensor-cells":
+    const: 0
+
+required:
+  - compatible
+  - reg
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    dfx-server {
+        #address-cells = <1>;
+        #size-cells = <1>;
+
+        temperature-sensor@f8078 {
+            compatible = "marvell,98dx3236-thermal";
+            reg = <0xf8078 0x4>;
+            #thermal-sensor-cells = <0>;
+        };
+    };
