@@ -525,3 +525,45 @@ define Device/zyxel_nas326
   KERNEL_INITRAMFS := kernel-bin | append-dtb | uImage none
 endef
 TARGET_DEVICES += zyxel_nas326
+
+# RouterBOOT loads an ELF (netboot, and from the YAFFS "bootimage" NPK). Wrap
+# zImage + appended DTB into one loadable segment at address 0 with entry 0,
+# the layout of arch/arm/boot/compressed/vmlinux. Works for both kernel
+# variants (zImage and zImage-initramfs); RouterBOOT's own DTB is ignored.
+define Build/mikrotik-elf
+	$(TARGET_CROSS)objcopy -I binary -O elf32-littlearm -B arm $@ $@.o
+	$(TARGET_CROSS)ld -m armelf_linux_eabi -T $(CURDIR)/mikrotik-elf.lds -e 0 \
+		-o $@.elf $@.o
+	$(TARGET_CROSS)strip -s -o $@ $@.elf
+endef
+
+define Device/mikrotik_crs3xx-98dx3236
+  DEVICE_VENDOR := MikroTik
+  BLOCKSIZE := 64k
+  IMAGE_SIZE := 15616k
+  KERNEL := kernel-bin | append-dtb | mikrotik-elf
+  KERNEL_INITRAMFS := kernel-bin | append-dtb | mikrotik-elf
+  # NPK as YAFFS "bootimage": booted by RouterBOOT 7 and also by 6.45.9
+  # (CRS305); an ELF "kernel" (ath79 RouterBOOT 6 format) is not booted
+  IMAGES := sysupgrade-v7.bin
+  IMAGE/sysupgrade-v7.bin := append-kernel | kernel-pack-npk | \
+	yaffs-filesystem -L | pad-to $$$$(BLOCKSIZE) | \
+	append-rootfs | pad-rootfs | check-size | append-metadata
+  # switch defaults as on the realtek target (DEVICE_TYPE basic), no U-Boot
+  DEVICE_PACKAGES := ethtool -dnsmasq -odhcpd-ipv6only -ppp -ppp-mod-pppoe \
+	-kmod-nft-offload -uboot-envtools -kmod-mvneta
+endef
+
+define Device/mikrotik_crs305-1g-4s
+  $(Device/mikrotik_crs3xx-98dx3236)
+  DEVICE_MODEL := CRS305-1G-4S+
+  DEVICE_DTS := armada-xp-98dx3236-mikrotik-crs305-1g-4s
+endef
+TARGET_DEVICES += mikrotik_crs305-1g-4s
+
+define Device/mikrotik_crs326-24g-2s
+  $(Device/mikrotik_crs3xx-98dx3236)
+  DEVICE_MODEL := CRS326-24G-2S+
+  DEVICE_DTS := armada-xp-98dx3236-mikrotik-crs326-24g-2s
+endef
+TARGET_DEVICES += mikrotik_crs326-24g-2s

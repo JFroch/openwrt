@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/*
+ * MikroTik CRS305-1G-4S+ (Marvell 98DX3236, 512 MiB, 16 MiB SPI NOR)
+ *
+ * Wiring as observed on the board and from the RouterBOOT DTB
+ * (port-map 0, 24-27; reset GPIO 18). Verified on the board: ether1, SFP
+ * cage 1 module detection/EEPROM/TX enable, shift register inputs.
+ * - ether1: Qualcomm AR8031 PHY at SMI0 address 0, SGMII on port/MAC 0
+ *   (lane 0)
+ * - sfpplus1-4: ports/MACs 24-27, SERDES lanes 6-9, RX polarity inverted
+ *   on lanes 7 and 9
+ * - SFP I2C: one bus behind a GPIO mux (GPIO 26/27, Gray coded)
+ * - SFP control/status: 16+16 bit SPI shift register on CS1, GPIO 6 latch
+ * Not decoded yet: blue part of the user LED
+ */
+
+#include "armada-xp-98dx3236-mikrotik-crs3xx.dtsi"
+
+/ {
+	model = "MikroTik CRS305-1G-4S+";
+	compatible = "mikrotik,crs305-1g-4s", "marvell,armadaxp-98dx3236",
+		     "marvell,armada-370-xp";
+
+	aliases {
+		led-boot = &led_user;
+		led-failsafe = &led_user;
+		led-running = &led_user;
+		led-upgrade = &led_user;
+	};
+
+	/*
+	 * Two-colour user LED: GPIO 17 high = green (verified 27.11., active
+	 * high like the CRS326). The blue part (used by the vendor firmware) is not
+	 * on a CPU GPIO or the shift register; the blue power LED is hardwired.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_user: led-user {
+			label = "green:user";
+			gpios = <&gpio0 17 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+		};
+	};
+
+	/*
+	 * Channel select: GPIO 26 = ch bit 1, GPIO 27 = ch bit 0 ^ bit 1.
+	 * Channel n is cage n+1 (EEPROM read before the init of lane 6+n).
+	 */
+	i2c-mux {
+		compatible = "i2c-mux-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		i2c-parent = <&i2c0>;
+		mux-gpios = <&gpio0 27 GPIO_ACTIVE_HIGH>,
+			    <&gpio0 26 GPIO_ACTIVE_HIGH>;
+
+		i2c_sfp1: i2c@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		i2c_sfp2: i2c@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		i2c_sfp4: i2c@2 {
+			reg = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		i2c_sfp3: i2c@3 {
+			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
+
+	/*
+	 * Shift register slot s of cage n+1 = 0, 2, 3, 1: output 2s =
+	 * TX_DISABLE (1 = off), output 2s+1 = a per-port setting (rate
+	 * select?). Inputs (lines 16 + 4s + i): i = 0 TX_FAULT (0 with a
+	 * module, pulled up when empty; same order as the CRS326), 1 = MOD_ABS,
+	 * 2 = LOS (verified 27.11.: 0 with light, 1 without).
+	 */
+	sfp1: sfp-1 {
+		compatible = "sff,sfp";
+		i2c-bus = <&i2c_sfp1>;
+		tx-disable-gpios = <&sr 0 GPIO_ACTIVE_HIGH>;
+		tx-fault-gpios = <&sr 16 GPIO_ACTIVE_HIGH>;
+		mod-def0-gpios = <&sr 17 GPIO_ACTIVE_LOW>;
+		los-gpios = <&sr 18 GPIO_ACTIVE_HIGH>;
+	};
+
+	sfp2: sfp-2 {
+		compatible = "sff,sfp";
+		i2c-bus = <&i2c_sfp2>;
+		tx-disable-gpios = <&sr 4 GPIO_ACTIVE_HIGH>;
+		tx-fault-gpios = <&sr 24 GPIO_ACTIVE_HIGH>;
+		mod-def0-gpios = <&sr 25 GPIO_ACTIVE_LOW>;
+		los-gpios = <&sr 26 GPIO_ACTIVE_HIGH>;
+	};
+
+	sfp3: sfp-3 {
+		compatible = "sff,sfp";
+		i2c-bus = <&i2c_sfp3>;
+		tx-disable-gpios = <&sr 6 GPIO_ACTIVE_HIGH>;
+		tx-fault-gpios = <&sr 28 GPIO_ACTIVE_HIGH>;
+		mod-def0-gpios = <&sr 29 GPIO_ACTIVE_LOW>;
+		los-gpios = <&sr 30 GPIO_ACTIVE_HIGH>;
+	};
+
+	sfp4: sfp-4 {
+		compatible = "sff,sfp";
+		i2c-bus = <&i2c_sfp4>;
+		tx-disable-gpios = <&sr 2 GPIO_ACTIVE_HIGH>;
+		tx-fault-gpios = <&sr 20 GPIO_ACTIVE_HIGH>;
+		mod-def0-gpios = <&sr 21 GPIO_ACTIVE_LOW>;
+		los-gpios = <&sr 22 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&spi0 {
+	/* CS1 (shift register) is GPIO 6, its rising edge latches the outputs */
+	cs-gpios = <0>, <&gpio0 6 GPIO_ACTIVE_LOW>;
+
+	sr: gpio@1 {
+		compatible = "mikrotik,crs3xx-shift-register";
+		reg = <1>;
+		registers-number = <2>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		spi-max-frequency = <1000000>;
+		spi-cpol;
+		spi-cpha;
+	};
+};
+
+&pp0 {
+	mdio0 {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		phy0: ethernet-phy@0 {
+			reg = <0>;
+		};
+	};
+
+	ethernet-ports {
+		port@0 {
+			reg = <0>;
+			label = "eth";	/* "ETH/BOOT" on the case */
+			nvmem-cells = <&macaddr_hard 0>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy0>;
+			phy-mode = "sgmii";
+		};
+
+		port@18 {
+			reg = <24>;
+			label = "sfpplus1";
+			nvmem-cells = <&macaddr_hard 1>;
+			nvmem-cell-names = "mac-address";
+			phy-mode = "1000base-x";
+			managed = "in-band-status";
+			sfp = <&sfp1>;
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@0 {
+					reg = <0>;
+					function = LED_FUNCTION_LAN;
+				};
+
+				led@1 {
+					reg = <1>;
+					function = LED_FUNCTION_SPEED_LAN;
+				};
+			};
+		};
+
+		port@19 {
+			reg = <25>;
+			label = "sfpplus2";
+			nvmem-cells = <&macaddr_hard 2>;
+			nvmem-cell-names = "mac-address";
+			rx-polarity = <PHY_POL_INVERT>;
+			phy-mode = "1000base-x";
+			managed = "in-band-status";
+			sfp = <&sfp2>;
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@2 {
+					reg = <2>;
+					function = LED_FUNCTION_LAN;
+				};
+
+				led@3 {
+					reg = <3>;
+					function = LED_FUNCTION_SPEED_LAN;
+				};
+			};
+		};
+
+		port@1a {
+			reg = <26>;
+			label = "sfpplus3";
+			nvmem-cells = <&macaddr_hard 3>;
+			nvmem-cell-names = "mac-address";
+			phy-mode = "1000base-x";
+			managed = "in-band-status";
+			sfp = <&sfp3>;
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@4 {
+					reg = <4>;
+					function = LED_FUNCTION_LAN;
+				};
+
+				led@5 {
+					reg = <5>;
+					function = LED_FUNCTION_SPEED_LAN;
+				};
+			};
+		};
+
+		port@1b {
+			reg = <27>;
+			label = "sfpplus4";
+			nvmem-cells = <&macaddr_hard 4>;
+			nvmem-cell-names = "mac-address";
+			rx-polarity = <PHY_POL_INVERT>;
+			phy-mode = "1000base-x";
+			managed = "in-band-status";
+			sfp = <&sfp4>;
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@6 {
+					reg = <6>;
+					function = LED_FUNCTION_LAN;
+				};
+
+				led@7 {
+					reg = <7>;
+					function = LED_FUNCTION_SPEED_LAN;
+				};
+			};
+		};
+	};
+};

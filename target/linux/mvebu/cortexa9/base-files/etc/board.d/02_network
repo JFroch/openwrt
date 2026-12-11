@@ -20,6 +20,17 @@ mvebu_setup_interfaces()
 	zyxel,nas326)
 		ucidef_set_interface_lan "eth0" "dhcp"
 		;;
+	mikrotik,crs305-1g-4s)
+		# "ETH/BOOT" (SGMII PHY) and four SFP+ cages, names as on the case
+		ucidef_set_bridge_device switch
+		ucidef_set_interface_lan "eth sfpplus1 sfpplus2 sfpplus3 sfpplus4"
+		;;
+	mikrotik,crs326-24g-2s)
+		# VLAN aware switch bridge with lan on VLAN 1, as on realtek; port
+		# names as on the case (numbers 1-24, as p1-p8 on the RB5009)
+		ucidef_set_bridge_device switch
+		ucidef_set_interface_lan "p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 sfpplus1 sfpplus2"
+		;;
 	cznic,turris-omnia)
 		ucidef_set_interfaces_lan_wan "lan0 lan1 lan2 lan3 lan4" "eth2"
 		;;
@@ -93,6 +104,13 @@ mvebu_setup_macs()
 	linksys,wrt32x)
 		label_mac=$(mtd_get_mac_ascii devinfo hw_mac_addr)
 		wan_mac=$(macaddr_setbit_la $label_mac)
+		;;
+	mikrotik,crs305-1g-4s|\
+	mikrotik,crs326-24g-2s)
+		# every port has its own MAC (base + n, DT); keep the bridge and
+		# its VLAN devices on the base MAC whatever port comes first
+		label_mac=$(cat /sys/firmware/mikrotik/hard_config/mac_base)
+		ucidef_set_bridge_mac "$label_mac"
 		;;
 	linksys,wrt1900ac-v1)
 		label_mac=$(mtd_get_mac_ascii devinfo hw_mac_addr)

@@ -1,0 +1,724 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/*
+ * MikroTik CRS326-24G-2S+ (Marvell 98DX3236, 512 MiB, 16 MiB SPI NOR)
+ *
+ * Verified on hardware: switch/CPU port, 24 copper ports, port LEDs, both
+ * SFP+ cages (1000BASE-X and 10GBASE-R), SFP I2C mux and TX_DISABLE outputs.
+ */
+
+#include "armada-xp-98dx3236-mikrotik-crs3xx.dtsi"
+
+/ {
+	model = "MikroTik CRS326-24G-2S+";
+	compatible = "mikrotik,crs326-24g-2s", "marvell,armadaxp-98dx3236",
+		     "marvell,armada-370-xp";
+
+	aliases {
+		led-boot = &led_user;
+		led-failsafe = &led_user;
+		led-running = &led_user;
+		led-upgrade = &led_user;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led_user: led-user {
+			label = "green:user";
+			gpios = <&gpio0 17 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+		};
+	};
+
+	/*
+	 * Both SFP cages share i2c0 through a mux driven by output 6 of the
+	 * shift register (0 = cage 1, 1 = cage 2). MOD_ABS/LOS/TX_FAULT are
+	 * probably on the shift register inputs (not decoded yet), so module
+	 * presence is detected over I2C.
+	 */
+	i2c-mux {
+		compatible = "i2c-mux-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		i2c-parent = <&i2c0>;
+		mux-gpios = <&sr 6 GPIO_ACTIVE_HIGH>;
+
+		i2c_sfp1: i2c@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		i2c_sfp2: i2c@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
+
+	/*
+	 * SFP control/status on the SPI shift register (outputs 0-7, inputs
+	 * 8-15): per cage TX_DISABLE out, TX_FAULT/MOD_ABS/LOS in (verified by
+	 * pulling modules).
+	 */
+	sfp1: sfp-1 {
+		compatible = "sff,sfp";
+		i2c-bus = <&i2c_sfp1>;
+		tx-disable-gpios = <&sr 0 GPIO_ACTIVE_HIGH>;
+		tx-fault-gpios = <&sr 8 GPIO_ACTIVE_HIGH>;
+		mod-def0-gpios = <&sr 9 GPIO_ACTIVE_LOW>;
+		los-gpios = <&sr 10 GPIO_ACTIVE_HIGH>;
+	};
+
+	sfp2: sfp-2 {
+		compatible = "sff,sfp";
+		i2c-bus = <&i2c_sfp2>;
+		tx-disable-gpios = <&sr 3 GPIO_ACTIVE_HIGH>;
+		tx-fault-gpios = <&sr 11 GPIO_ACTIVE_HIGH>;
+		mod-def0-gpios = <&sr 12 GPIO_ACTIVE_LOW>;
+		los-gpios = <&sr 13 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&spi0 {
+	/* CS5 (shift register) is GPIO 8, its rising edge latches the outputs */
+	cs-gpios = <0>, <0>, <0>, <0>, <0>, <&gpio0 8 GPIO_ACTIVE_LOW>;
+
+	/*
+	 * Output shift register: bit 0 TX_DISABLE cage 1, bit 3
+	 * TX_DISABLE cage 2, bit 6 SFP I2C mux. The other bits have no
+	 * visible function (all 0 verified harmless).
+	 */
+	sr: gpio@5 {
+		compatible = "mikrotik,crs3xx-shift-register";
+		reg = <5>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		spi-max-frequency = <1000000>;
+		spi-cpol;
+		spi-cpha;
+	};
+};
+
+&pp0 {
+	/* SMI0: PHYs of lan1-lan16 (two 88E1680 octal QSGMII PHYs) */
+	mdio0 {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		phy0: ethernet-phy@0 {
+			reg = <0>;
+		};
+
+		phy1: ethernet-phy@1 {
+			reg = <1>;
+		};
+
+		phy2: ethernet-phy@2 {
+			reg = <2>;
+		};
+
+		phy3: ethernet-phy@3 {
+			reg = <3>;
+		};
+
+		phy4: ethernet-phy@4 {
+			reg = <4>;
+		};
+
+		phy5: ethernet-phy@5 {
+			reg = <5>;
+		};
+
+		phy6: ethernet-phy@6 {
+			reg = <6>;
+		};
+
+		phy7: ethernet-phy@7 {
+			reg = <7>;
+		};
+
+		phy8: ethernet-phy@8 {
+			reg = <8>;
+		};
+
+		phy9: ethernet-phy@9 {
+			reg = <9>;
+		};
+
+		phy10: ethernet-phy@a {
+			reg = <10>;
+		};
+
+		phy11: ethernet-phy@b {
+			reg = <11>;
+		};
+
+		phy12: ethernet-phy@c {
+			reg = <12>;
+		};
+
+		phy13: ethernet-phy@d {
+			reg = <13>;
+		};
+
+		phy14: ethernet-phy@e {
+			reg = <14>;
+		};
+
+		phy15: ethernet-phy@f {
+			reg = <15>;
+		};
+	};
+
+	/* SMI1: PHYs of lan17-lan24 */
+	mdio1 {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		phy16: ethernet-phy@0 {
+			reg = <0>;
+		};
+
+		phy17: ethernet-phy@1 {
+			reg = <1>;
+		};
+
+		phy18: ethernet-phy@2 {
+			reg = <2>;
+		};
+
+		phy19: ethernet-phy@3 {
+			reg = <3>;
+		};
+
+		phy20: ethernet-phy@4 {
+			reg = <4>;
+		};
+
+		phy21: ethernet-phy@5 {
+			reg = <5>;
+		};
+
+		phy22: ethernet-phy@6 {
+			reg = <6>;
+		};
+
+		phy23: ethernet-phy@7 {
+			reg = <7>;
+		};
+	};
+
+	ethernet-ports {
+		port@0 {
+			reg = <0>;
+			label = "p1";
+			nvmem-cells = <&macaddr_hard 0>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy0>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@17 {
+					reg = <23>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			label = "p2";
+			nvmem-cells = <&macaddr_hard 1>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy1>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@16 {
+					reg = <22>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@2 {
+			reg = <2>;
+			label = "p3";
+			nvmem-cells = <&macaddr_hard 2>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy2>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@15 {
+					reg = <21>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@3 {
+			reg = <3>;
+			label = "p4";
+			nvmem-cells = <&macaddr_hard 3>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy3>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@14 {
+					reg = <20>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@4 {
+			reg = <4>;
+			label = "p5";
+			nvmem-cells = <&macaddr_hard 4>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy4>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@13 {
+					reg = <19>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@5 {
+			reg = <5>;
+			label = "p6";
+			nvmem-cells = <&macaddr_hard 5>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy5>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@12 {
+					reg = <18>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@6 {
+			reg = <6>;
+			label = "p7";
+			nvmem-cells = <&macaddr_hard 6>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy6>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@11 {
+					reg = <17>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@7 {
+			reg = <7>;
+			label = "p8";
+			nvmem-cells = <&macaddr_hard 7>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy7>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@10 {
+					reg = <16>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@8 {
+			reg = <8>;
+			label = "p9";
+			nvmem-cells = <&macaddr_hard 8>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy8>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@f {
+					reg = <15>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@9 {
+			reg = <9>;
+			label = "p10";
+			nvmem-cells = <&macaddr_hard 9>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy9>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@e {
+					reg = <14>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@a {
+			reg = <10>;
+			label = "p11";
+			nvmem-cells = <&macaddr_hard 10>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy10>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@d {
+					reg = <13>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@b {
+			reg = <11>;
+			label = "p12";
+			nvmem-cells = <&macaddr_hard 11>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy11>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@c {
+					reg = <12>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@c {
+			reg = <12>;
+			label = "p13";
+			nvmem-cells = <&macaddr_hard 12>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy12>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@b {
+					reg = <11>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@d {
+			reg = <13>;
+			label = "p14";
+			nvmem-cells = <&macaddr_hard 13>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy13>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@a {
+					reg = <10>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@e {
+			reg = <14>;
+			label = "p15";
+			nvmem-cells = <&macaddr_hard 14>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy14>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@9 {
+					reg = <9>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@f {
+			reg = <15>;
+			label = "p16";
+			nvmem-cells = <&macaddr_hard 15>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy15>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@8 {
+					reg = <8>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@10 {
+			reg = <16>;
+			label = "p17";
+			nvmem-cells = <&macaddr_hard 16>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy16>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@7 {
+					reg = <7>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@11 {
+			reg = <17>;
+			label = "p18";
+			nvmem-cells = <&macaddr_hard 17>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy17>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@6 {
+					reg = <6>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@12 {
+			reg = <18>;
+			label = "p19";
+			nvmem-cells = <&macaddr_hard 18>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy18>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@5 {
+					reg = <5>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@13 {
+			reg = <19>;
+			label = "p20";
+			nvmem-cells = <&macaddr_hard 19>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy19>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@4 {
+					reg = <4>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@14 {
+			reg = <20>;
+			label = "p21";
+			nvmem-cells = <&macaddr_hard 20>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy20>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@3 {
+					reg = <3>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@15 {
+			reg = <21>;
+			label = "p22";
+			nvmem-cells = <&macaddr_hard 21>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy21>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@2 {
+					reg = <2>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@16 {
+			reg = <22>;
+			label = "p23";
+			nvmem-cells = <&macaddr_hard 22>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy22>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@1 {
+					reg = <1>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@17 {
+			reg = <23>;
+			label = "p24";
+			nvmem-cells = <&macaddr_hard 23>;
+			nvmem-cell-names = "mac-address";
+			phy-handle = <&phy23>;
+			phy-mode = "qsgmii";
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@0 {
+					reg = <0>;
+					function = LED_FUNCTION_LAN;
+				};
+			};
+		};
+
+		port@18 {
+			reg = <24>;
+			label = "sfpplus1";
+			nvmem-cells = <&macaddr_hard 24>;
+			nvmem-cell-names = "mac-address";
+			/* SERDES lane 6, RX polarity inverted */
+			rx-polarity = <PHY_POL_INVERT>;
+			phy-mode = "1000base-x";
+			managed = "in-band-status";
+			sfp = <&sfp1>;
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@1f {
+					reg = <31>;
+					function = LED_FUNCTION_LAN;
+				};
+
+				led@1e {
+					reg = <30>;
+					function = LED_FUNCTION_SPEED_LAN;
+				};
+			};
+		};
+
+		port@19 {
+			reg = <25>;
+			label = "sfpplus2";
+			nvmem-cells = <&macaddr_hard 25>;
+			nvmem-cell-names = "mac-address";
+			/* wired to MAC 28 (SERDES lane 10), RX polarity inverted */
+			marvell,mac = <28>;
+			rx-polarity = <PHY_POL_INVERT>;
+			phy-mode = "1000base-x";
+			managed = "in-band-status";
+			sfp = <&sfp2>;
+
+			leds {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@1d {
+					reg = <29>;
+					function = LED_FUNCTION_LAN;
+				};
+
+				led@1c {
+					reg = <28>;
+					function = LED_FUNCTION_SPEED_LAN;
+				};
+			};
+		};
+	};
+};

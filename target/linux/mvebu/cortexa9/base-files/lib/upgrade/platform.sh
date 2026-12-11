@@ -16,8 +16,27 @@ nas326_initial_setup()
 	ubirmvol /dev/ubi0 -N ubi_rootfs1
 }
 
+# Unlike ath79, RouterBOOT on these boards boots the kernel as NPK file
+# "bootimage" also in version 6 (CRS305 with 6.45.9, as RouterOS 7 does);
+# an ELF "kernel" is not booted there.
+platform_check_image_mikrotik_nor() {
+	# YAFFS object name at offset 10, NUL padded
+	local bootentry="$(dd bs=10 skip=1 count=1 if="$1" 2>/dev/null | tr -d '\0')"
+
+	if [ "$bootentry" != "bootimage" ]; then
+		v "RouterBOOT requires NPK-in-YAFFS image (sysupgrade-v7.bin)"
+		return 1
+	fi
+
+	return 0
+}
+
 platform_check_image() {
 	case "$(board_name)" in
+	mikrotik,crs305-1g-4s|\
+	mikrotik,crs326-24g-2s)
+		platform_check_image_mikrotik_nor "$1"
+		;;
 	cznic,turris-omnia|\
 	kobol,helios4|\
 	solidrun,clearfog-base-a1|\
@@ -101,6 +120,12 @@ platform_do_upgrade() {
 	linksys,wrt3200acm|\
 	linksys,wrt32x)
 		platform_do_upgrade_linksys "$1"
+		;;
+	mikrotik,crs305-1g-4s|\
+	mikrotik,crs326-24g-2s)
+		PART_NAME=firmware
+		[ "$(rootfs_type)" = "tmpfs" ] && mtd erase firmware
+		default_do_upgrade "$1"
 		;;
 	*)
 		default_do_upgrade "$1"

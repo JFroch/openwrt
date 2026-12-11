@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/*
+ * Common parts of the MikroTik CRS3xx switches with the Marvell 98DX3236
+ * (CRS326-24G-2S+, CRS305-1G-4S+): 512 MiB, 16 MiB SPI NOR,
+ * RouterBOOT. Based on the mainline/U-Boot armada-xp-crs3*.dtsi.
+ *
+ * Booted by MikroTik RouterBOOT as an ELF with appended DTB. RouterBOOT
+ * leaves the internal registers at 0xf1000000.
+ *
+ * Flash layout (verified on the CRS326, same RouterBOOT on the CRS305):
+ *   0x000000 RouterBOOT (kwbimage + DDR training + compressed main)
+ *   0x02f000 hard_config     0x030000 RouterBOOT DTB
+ *   0x040000 backup booter   0x050000 soft_config (own erase block)
+ *   0x060000 unknown data (one page at 0x070000)
+ *   0x080000 SwOS primary    0x098000 SwOS backup
+ *   0x0c0000 RouterOS -> OpenWrt "firmware": YAFFS2 with the kernel as NPK
+ *            file "bootimage" (RouterBOOT v7), then squashfs + JFFS2
+ *            overlay (mtdsplit "mikrotik,minor").
+ * Everything except soft_config (boot settings, e.g. the boot OS) and the
+ * firmware partition stays read-only.
+ */
+
+/dts-v1/;
+#include "armada-xp-98dx3236.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/phy/phy.h>
+
+/ {
+	chosen {
+		bootargs = "console=ttyS0,115200";
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0 0x00000000 0 0x20000000>;
+	};
+
+	/*
+	 * Fixed 800 MHz CPU clock (sample at reset, RouterBOOT banner). A single
+	 * OPP lets cpufreq-dt report it (htop, LuCI) without ever scaling: the
+	 * Armada XP full/half DFS is not known to work on the 98DX3236.
+	 */
+	cpu_opp_table: opp-table {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-800000000 {
+			opp-hz = /bits/ 64 <800000000>;
+		};
+	};
+
+	/*
+	 * As on the Realtek switch SoCs: one die, shown as CPU temperature.
+	 * The 105 C trip is Realtek's value; no public limit for the 98DX3236
+	 * and the vendor firmware only displays the temperature.
+	 */
+	thermal-zones {
+		cpu-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			coefficients = <1000 0>;
+			thermal-sensors = <&die_temp>;
+
+			trips {
+				cpu-crit {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+	};
+
+	/* reset button: GPIO 18, low when pressed (both RouterBOOT DTBs) */
+	keys {
+		compatible = "gpio-keys";
+
+		key-reset {
+			label = "reset";
+			gpios = <&gpio0 18 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+		};
+	};
+};
+
+&{/cpus/cpu@0} {
+	/*
+	 * The clock complex registers no CPU clock on the 98DX3236 (cpufreq-dt
+	 * get() fails); use the sample-at-reset core clock output "cpuclk".
+	 */
+	clocks = <&coreclk 1>;
+	operating-points-v2 = <&cpu_opp_table>;
+};
+
+/*
+ * Second core. The 98DX3236 has two Sheeva cores (the vendor firmware
+ * starts both on the CRS326); mainline only describes one for this SoC. The
+ * 98dx3236-smp enable method needs the resume control for the secondary
+ * boot address (as in armada-xp-98dx3336.dtsi).
+ */
+&{/cpus} {
+	cpu@1 {
+		device_type = "cpu";
+		compatible = "marvell,sheeva-v7";
+		reg = <1>;
+		clocks = <&coreclk 1>;
+		operating-points-v2 = <&cpu_opp_table>;
+	};
+};
+
+&{/soc/internal-regs} {
+	resume@20980 {
+		compatible = "marvell,98dx3336-resume-ctrl";
+		reg = <0x20980 0x10>;
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&i2c0 {
+	clock-frequency = <100000>;
+	status = "okay";
+};
+
+&spi0 {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <50000000>;
+		/*
+		 * Same SPI mode as the CRS326 shift register on CS5: switching
+		 * the clock polarity between the devices corrupted the first
+		 * byte of flash reads (~18% of short reads with the inputs
+		 * polled).
+		 */
+		spi-cpol;
+		spi-cpha;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				compatible = "mikrotik,routerboot-partitions";
+				#address-cells = <1>;
+				#size-cells = <1>;
+				label = "RouterBoot";
+				reg = <0x0 0x50000>;
+				read-only;
+
+				hard_config: hard_config {
+					reg = <0x2f000 0x1000>;
+					read-only;
+
+					nvmem-layout {
+						compatible = "mikrotik,routerboot-nvmem";
+
+						macaddr_hard: base-mac-address {
+							#nvmem-cell-cells = <1>;
+						};
+					};
+				};
+
+				dtb_config {
+					reg = <0x30000 0x10000>;
+					read-only;
+				};
+			};
+
+			/* outside "RouterBoot": a read-only parent keeps it read-only */
+			partition@50000 {
+				label = "soft_config";
+				reg = <0x50000 0x10000>;
+			};
+
+			partition@60000 {
+				label = "reserved";
+				reg = <0x60000 0x20000>;
+				read-only;
+			};
+
+			partition@80000 {
+				label = "SwOS";
+				reg = <0x80000 0x40000>;
+				read-only;
+			};
+
+			firmware: partition@c0000 {
+				compatible = "mikrotik,minor";
+				label = "firmware";
+				reg = <0xc0000 0xf40000>;
+			};
+		};
+	};
+};
+
+/*
+ * The switch core is behind a 64 MiB MBUS window. Its MG unit (first MiB)
+ * holds the SDMA used by the CPU port; everything else is reached through
+ * the address completion register by the DSA driver (the packet processor
+ * node pp0 of armada-xp-98dx3236.dtsi). The boards add the MDIO buses and
+ * front ports.
+ */
+&switch {
+	ranges = <0 MBUS_ID(0x03, 0x00) 0 0x4000000>;
+
+	cpu_eth: ethernet@0 {
+		compatible = "marvell,98dx3236-cpu-eth";
+		reg = <0 0x100000>;
+		interrupts = <33>;	/* MG global interrupt (SDMA) */
+		nvmem-cells = <&macaddr_hard 0>;
+		nvmem-cell-names = "mac-address";
+	};
+};
+
+&dfx {
+	/* die temperature (switch core and CPU) */
+	die_temp: temperature-sensor@f8078 {
+		compatible = "marvell,98dx3236-thermal";
+		reg = <0xf8078 0x4>;
+		#thermal-sensor-cells = <0>;
+	};
+};
+
+&pp0 {
+	ethernet-ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@3f {
+			reg = <63>;
+			ethernet = <&cpu_eth>;
+			phy-mode = "internal";
+
+			fixed-link {
+				speed = <1000>;
+				full-duplex;
+			};
+		};
+	};
+};
