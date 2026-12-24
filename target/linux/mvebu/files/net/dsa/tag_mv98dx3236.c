@@ -40,6 +40,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/etherdevice.h>
+#include <linux/if_bridge.h>
 #include <linux/if_vlan.h>
 #include <linux/unaligned.h>
 
@@ -73,6 +74,20 @@
 #define MV98DX_TX_W1		BIT(15)
 #define MV98DX_VID_NONE		0xfff
 
+/*
+ * Ports of an 802.1ad bridge take 0x88a8 as their VLAN tag (the switch
+ * driver sets their TPIDs up so); everywhere else it is 0x8100.
+ */
+static u16 mv98dx_port_tpid(const struct dsa_port *dp)
+{
+	struct net_device *br = dsa_port_bridge_dev_get(dp);
+	u16 proto = ETH_P_8021Q;
+
+	if (br)
+		br_vlan_get_proto(br, &proto);
+	return proto;
+}
+
 static struct sk_buff *mv98dx_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct dsa_port *dp = dsa_user_to_port(dev);
@@ -84,7 +99,9 @@ static struct sk_buff *mv98dx_xmit(struct sk_buff *skb, struct net_device *dev)
 	     FIELD_PREP(MV98DX_W0_PORT, dp->index) |
 	     MV98DX_W0_EXT;
 
-	if (skb->protocol == htons(ETH_P_8021Q)) {
+	/* other tags are sent as they are, as payload */
+	if (skb->protocol == htons(ETH_P_8021Q) &&
+	    mv98dx_port_tpid(dp) == ETH_P_8021Q) {
 		u16 tci;
 
 		/* Convert the 802.1Q header (4 bytes) into the tag: grow by
@@ -168,8 +185,9 @@ static struct sk_buff *mv98dx_rcv(struct sk_buff *skb, struct net_device *dev)
 		if (w1 & MV98DX_W1_CFI)
 			tci |= VLAN_CFI_MASK;
 
-		/* Turn the last 4 tag bytes into an 802.1Q header */
-		put_unaligned_be16(ETH_P_8021Q, vhdr);
+		/* Turn the last 4 tag bytes into a VLAN header */
+		put_unaligned_be16(mv98dx_port_tpid(dsa_user_to_port(skb->dev)),
+				   vhdr);
 		put_unaligned_be16(tci, vhdr + 2);
 		memcpy(hdr + MV98DX_HLEN - VLAN_HLEN, vhdr, VLAN_HLEN);
 

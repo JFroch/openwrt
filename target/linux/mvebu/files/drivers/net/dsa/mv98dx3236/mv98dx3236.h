@@ -175,6 +175,30 @@
 #define   PORT_VLAN_INGRESS_MIRROR BIT(7)
 
 /*
+ * VLAN tag ethertypes (TPIDs). The ingress table holds 8 TPIDs, each port
+ * selects the ones recognised as tag (16 bit select per port; [7:0] are
+ * taken as outer tag TPIDs, [15:8] as inner). The egress table holds 8
+ * TPIDs too, each port has the index of the one its outer and inner tags get.
+ * The reset values have 0x8100 everywhere and all bits selected. 802.1ad
+ * bridges use entry 7 (0x88a8). Layout from the RouterOS register dump
+ * ("TPID IN", "TPID EG", "tag0/tag1").
+ */
+#define MV98DX_TPID_IN(i)		(0x16000300 + ((i) / 2) * 4)
+#define MV98DX_TPID_IN_SEL(p)	(0x16000310 + ((p) / 2) * 4)
+#define   TPID_HALF(i)		(0xffff << (((i) & 1) * 16))
+#define   TPID_HALF_VAL(i, v)	((v) << (((i) & 1) * 16))
+#define   TPID_SEL_OUTER(m)	(m)
+#define   TPID_SEL_INNER(m)	((m) << 8)
+#define MV98DX_TPID_EG(i)		(0x1c000430 + ((i) / 2) * 4)
+#define MV98DX_TPID_EG_OUTER(p)	(0x1c000440 + ((p) / 8) * 4)
+#define   TPID_EG_IDX(p, v)	((v) << (((p) % 8) * 3))
+#define MV98DX_TPID_ENTRIES	8
+#define MV98DX_TPID_8021AD	7
+/* 802.1Q ports: all entries but the 802.1ad one; 802.1ad ports: outer only */
+#define   TPID_SEL_8021Q	(TPID_SEL_OUTER(0x7f) | TPID_SEL_INNER(0x7f))
+#define   TPID_SEL_8021AD	TPID_SEL_OUTER(BIT(MV98DX_TPID_8021AD))
+
+/*
  * Port mirroring (EQ unit), one analyzer is used:
  * analyzer interface 1 at 0x1400b020 (port << 7 | dev << 2, bit 20 always set),
  * global enable 0x1400b040 = 4. Ingress: port VLAN entry w0 bit 7 plus the
@@ -555,6 +579,9 @@ struct mv98dx_priv {
 	struct dentry *debugfs;
 	unsigned int lag_members;	/* ports in any offloaded LAG */
 	u32 lag_hash;			/* TRUNK_HASH_* in use by them */
+	/* ports of an 802.1ad bridge; TPID entry 7 set up for them */
+	unsigned long qinq;
+	bool tpid_8021ad;
 	/* ports with the isolated bridge flag */
 	unsigned long isolated;
 	unsigned long mirr_in;		/* ports mirrored on ingress */

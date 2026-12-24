@@ -301,12 +301,58 @@ static void mv98dx_port_apply_mode(struct mv98dx_priv *priv, int port)
 		   aware ? PORT_BRG_INGRESS_FILTER : 0);
 }
 
+/*
+ * 802.1ad bridges: their ports take 0x88a8 as the (outer) VLAN tag on ingress
+ * and egress, an 802.1Q tag stays payload. The 802.1ad TPID entry is set up
+ * when the first port needs it, after all ports stopped selecting that
+ * entry, so that 802.1Q ports keep their reset behaviour.
+ */
+static void mv98dx_port_set_tpid(struct mv98dx_priv *priv, int port, bool ad)
+{
+	int p;
+
+	if (ad == test_bit(port, &priv->qinq))
+		return;
+
+	if (ad && !priv->tpid_8021ad) {
+		for (p = 0; p < MV98DX_NUM_PORTS; p++)
+			mv98dx_rmw(priv, MV98DX_TPID_IN_SEL(p), TPID_HALF(p),
+				   TPID_HALF_VAL(p, TPID_SEL_8021Q));
+		mv98dx_rmw(priv, MV98DX_TPID_IN(MV98DX_TPID_8021AD),
+			   TPID_HALF(MV98DX_TPID_8021AD),
+			   TPID_HALF_VAL(MV98DX_TPID_8021AD, ETH_P_8021AD));
+		mv98dx_rmw(priv, MV98DX_TPID_EG(MV98DX_TPID_8021AD),
+			   TPID_HALF(MV98DX_TPID_8021AD),
+			   TPID_HALF_VAL(MV98DX_TPID_8021AD, ETH_P_8021AD));
+		priv->tpid_8021ad = true;
+	}
+
+	mv98dx_rmw(priv, MV98DX_TPID_IN_SEL(port), TPID_HALF(port),
+		   TPID_HALF_VAL(port, ad ? TPID_SEL_8021AD : TPID_SEL_8021Q));
+	mv98dx_rmw(priv, MV98DX_TPID_EG_OUTER(port), TPID_EG_IDX(port, 7),
+		   TPID_EG_IDX(port, ad ? MV98DX_TPID_8021AD : 0));
+	assign_bit(port, &priv->qinq, ad);
+}
+
+static int mv98dx_port_vlan_protocol(struct dsa_switch *ds, int port,
+				     u16 proto, struct netlink_ext_ack *extack)
+{
+	if (proto != ETH_P_8021Q && proto != ETH_P_8021AD)
+		return -EOPNOTSUPP;
+	mv98dx_port_set_tpid(ds->priv, port, proto == ETH_P_8021AD);
+	return 0;
+}
+
 static int mv98dx_port_bridge_join(struct dsa_switch *ds, int port,
 				   struct dsa_bridge bridge,
 				 bool *tx_fwd_offload,
 				 struct netlink_ext_ack *extack)
 {
 	struct mv98dx_priv *priv = ds->priv;
+	u16 proto = ETH_P_8021Q;
+
+	br_vlan_get_proto(bridge.dev, &proto);
+	mv98dx_port_set_tpid(priv, port, proto == ETH_P_8021AD);
 
 	/* dp->bridge is already set */
 	mv98dx_port_apply_mode(priv, port);
@@ -336,6 +382,7 @@ static void mv98dx_port_bridge_leave(struct dsa_switch *ds, int port,
 		mv98dx_vid_sync(priv, vid);
 	}
 
+	mv98dx_port_set_tpid(priv, port, false);
 	mv98dx_port_learning(priv, port, false);
 	mv98dx_port_stg_set(priv, port, BR_STATE_FORWARDING);
 	mv98dx_standalone_vid_update(priv);
@@ -854,6 +901,22 @@ static int mv98dx_setup(struct dsa_switch *ds)
 		mv98dx_write(priv, MV98DX_MIRR_IN_IDX(i * 10), 0);
 		mv98dx_write(priv, MV98DX_MIRR_OUT_IDX(i * 10), 0);
 	}
+
+	/* VLAN tag TPIDs at their reset values: 0x8100 only, see qinq */
+	for (i = 0; i < MV98DX_TPID_ENTRIES; i += 2) {
+		mv98dx_write(priv, MV98DX_TPID_IN(i),
+			     TPID_HALF_VAL(0, ETH_P_8021Q) |
+			     TPID_HALF_VAL(1, ETH_P_8021Q));
+		mv98dx_write(priv, MV98DX_TPID_EG(i),
+			     TPID_HALF_VAL(0, ETH_P_8021Q) |
+			     TPID_HALF_VAL(1, ETH_P_8021Q));
+	}
+	for (port = 0; port < MV98DX_NUM_PORTS; port += 2)
+		mv98dx_write(priv, MV98DX_TPID_IN_SEL(port), ~0U);
+	for (port = 0; port < MV98DX_FRONT_PORTS; port += 8)
+		mv98dx_write(priv, MV98DX_TPID_EG_OUTER(port), 0);
+	priv->qinq = 0;
+	priv->tpid_8021ad = false;
 
 	mv98dx_debugfs_init(priv);
 	mv98dx_led_start(priv);
@@ -1390,6 +1453,7 @@ static const struct dsa_switch_ops mv98dx_switch_ops = {
 	.port_change_mtu	= mv98dx_port_change_mtu,
 	.port_max_mtu		= mv98dx_port_max_mtu,
 	.port_vlan_filtering	= mv98dx_port_vlan_filtering,
+	.port_vlan_protocol	= mv98dx_port_vlan_protocol,
 	.port_vlan_add		= mv98dx_port_vlan_add,
 	.port_vlan_del		= mv98dx_port_vlan_del,
 	.port_fdb_add		= mv98dx_port_fdb_add,
