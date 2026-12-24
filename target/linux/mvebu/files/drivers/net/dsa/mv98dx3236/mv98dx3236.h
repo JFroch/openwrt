@@ -527,6 +527,10 @@ struct mv98dx_vlan {
 
 struct mv98dx_priv;
 struct mv98dx_port_stats;
+struct mv98dx_flow;
+
+/* ingress policy rules (tc flower), see mv98dx3236_tcam.c */
+#define MV98DX_TCAM_LINES	256
 
 struct mv98dx_pcs {
 	struct phylink_pcs pcs;
@@ -609,6 +613,16 @@ struct mv98dx_priv {
 	struct mv98dx_port_stats *stats;
 	spinlock_t stats_lock;		/* stats (MIB reads and their sums) */
 	struct mutex mib_lock;		/* one MIB read sequence at a time */
+	/* read-modify-write of the port VLAN entries */
+	struct mutex port_vlan_lock;
+	/* tc flower rules in TCAM line order, tcam_used of them */
+	struct mutex tcam_lock;
+	struct mv98dx_flow *tcam[MV98DX_TCAM_LINES];
+	unsigned int tcam_used;
+	unsigned int tcam_port_rules[MV98DX_FRONT_PORTS];
+	/* rule counters in use, and their periodic collection */
+	DECLARE_BITMAP(tcam_counters, MV98DX_TCAM_LINES);
+	struct delayed_work tcam_work;
 };
 
 static inline int mv98dx_port_to_mac(struct mv98dx_priv *priv, int port)
@@ -625,6 +639,17 @@ static inline int mv98dx_mac_to_lane(struct mv98dx_priv *priv, int mac)
 u32 mv98dx_read(struct mv98dx_priv *priv, u32 addr);
 void mv98dx_write(struct mv98dx_priv *priv, u32 addr, u32 val);
 void mv98dx_rmw(struct mv98dx_priv *priv, u32 addr, u32 clr, u32 set);
+void mv98dx_port_vlan_rmw(struct mv98dx_priv *priv, int port, u32 clr,
+			  u32 set);
+
+void mv98dx_tcam_init(struct mv98dx_priv *priv);
+void mv98dx_tcam_cleanup(struct mv98dx_priv *priv);
+int mv98dx_cls_flower_add(struct dsa_switch *ds, int port,
+			  struct flow_cls_offload *cls, bool ingress);
+int mv98dx_cls_flower_del(struct dsa_switch *ds, int port,
+			  struct flow_cls_offload *cls, bool ingress);
+int mv98dx_cls_flower_stats(struct dsa_switch *ds, int port,
+			    struct flow_cls_offload *cls, bool ingress);
 
 int mv98dx_mdio_register(struct mv98dx_priv *priv);
 

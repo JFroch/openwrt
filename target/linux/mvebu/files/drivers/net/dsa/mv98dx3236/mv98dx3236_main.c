@@ -95,6 +95,26 @@ void mv98dx_rmw(struct mv98dx_priv *priv, u32 addr, u32 clr, u32 set)
 }
 
 /*
+ * Change word 0 of a port VLAN entry. The entry is rewritten as a whole
+ * (writing word 2 commits it); the lock keeps the tc flower path, which
+ * does not hold the RTNL, from interleaving with the bridge callbacks.
+ */
+void mv98dx_port_vlan_rmw(struct mv98dx_priv *priv, int port, u32 clr, u32 set)
+{
+	u32 addr = MV98DX_PORT_VLAN(port);
+	u32 w0, w1, w2;
+
+	mutex_lock(&priv->port_vlan_lock);
+	w0 = mv98dx_read(priv, addr);
+	w1 = mv98dx_read(priv, addr + 4);
+	w2 = mv98dx_read(priv, addr + 8);
+	mv98dx_write(priv, addr, (w0 & ~clr) | set);
+	mv98dx_write(priv, addr + 4, w1);
+	mv98dx_write(priv, addr + 8, w2);	/* commits the entry */
+	mutex_unlock(&priv->port_vlan_lock);
+}
+
+/*
  * Write one VLAN table entry. @members/@tagged are bitmaps of front ports;
  * each port has a 2 bit field (bit 0 member, bit 1 tagged) starting at bit
  * 24 of word 0. @flags are the word 0 control bits (MV98DX_VLAN_FLAGS).
@@ -156,21 +176,14 @@ mv98dx_get_tag_protocol(struct dsa_switch *ds, int port,
 static void mv98dx_port_set_pvid(struct mv98dx_priv *priv, int port, u16 pvid,
 				 bool force)
 {
-	u32 addr = MV98DX_PORT_VLAN(port);
-	u32 w0 = mv98dx_read(priv, addr);
-	u32 w1 = mv98dx_read(priv, addr + 4);
-	u32 w2 = mv98dx_read(priv, addr + 8);
+	u32 set = FIELD_PREP(PORT_VLAN_PVID, pvid);
 
-	w0 &= ~(PORT_VLAN_PVID | PORT_VLAN_FORCE_PVID |
-		PORT_VLAN_INGRESS_MIRROR);
-	w0 |= FIELD_PREP(PORT_VLAN_PVID, pvid);
 	if (force)
-		w0 |= PORT_VLAN_FORCE_PVID;
+		set |= PORT_VLAN_FORCE_PVID;
 	if (test_bit(port, &priv->mirr_in))
-		w0 |= PORT_VLAN_INGRESS_MIRROR;
-	mv98dx_write(priv, addr, w0);
-	mv98dx_write(priv, addr + 4, w1);
-	mv98dx_write(priv, addr + 8, w2);	/* commits the entry */
+		set |= PORT_VLAN_INGRESS_MIRROR;
+	mv98dx_port_vlan_rmw(priv, port, PORT_VLAN_PVID | PORT_VLAN_FORCE_PVID |
+			     PORT_VLAN_INGRESS_MIRROR, set);
 }
 
 /* hardware learning only on bridged ports in learning/forwarding state */
@@ -902,6 +915,8 @@ static int mv98dx_setup(struct dsa_switch *ds)
 		mv98dx_write(priv, MV98DX_MIRR_OUT_IDX(i * 10), 0);
 	}
 
+	mv98dx_tcam_init(priv);
+
 	/* VLAN tag TPIDs at their reset values: 0x8100 only, see qinq */
 	for (i = 0; i < MV98DX_TPID_ENTRIES; i += 2) {
 		mv98dx_write(priv, MV98DX_TPID_IN(i),
@@ -959,6 +974,7 @@ static void mv98dx_teardown(struct dsa_switch *ds)
 		list_del(&r->list);
 		kfree(r);
 	}
+	mv98dx_tcam_cleanup(priv);
 	mv98dx_debugfs_exit(priv);
 	mv98dx_led_stop(ds->priv);
 	mv98dx_fdb_stop(ds->priv);
@@ -966,18 +982,8 @@ static void mv98dx_teardown(struct dsa_switch *ds)
 
 static void mv98dx_port_vlan_mirror(struct mv98dx_priv *priv, int port, bool en)
 {
-	u32 addr = MV98DX_PORT_VLAN(port);
-	u32 w0 = mv98dx_read(priv, addr);
-	u32 w1 = mv98dx_read(priv, addr + 4);
-	u32 w2 = mv98dx_read(priv, addr + 8);
-
-	if (en)
-		w0 |= PORT_VLAN_INGRESS_MIRROR;
-	else
-		w0 &= ~PORT_VLAN_INGRESS_MIRROR;
-	mv98dx_write(priv, addr, w0);
-	mv98dx_write(priv, addr + 4, w1);
-	mv98dx_write(priv, addr + 8, w2);	/* commits the entry */
+	mv98dx_port_vlan_rmw(priv, port, PORT_VLAN_INGRESS_MIRROR,
+			     en ? PORT_VLAN_INGRESS_MIRROR : 0);
 }
 
 /* the hardware has one analyzer here: all sessions must share the target */
@@ -1220,16 +1226,8 @@ static void mv98dx_port_policer_del(struct dsa_switch *ds, int port)
 /* trunk number of a port, 0 = none; both places must match */
 static void mv98dx_port_set_trunk(struct mv98dx_priv *priv, int port, int trunk)
 {
-	u32 addr = MV98DX_PORT_VLAN(port);
-	u32 w0 = mv98dx_read(priv, addr);
-	u32 w1 = mv98dx_read(priv, addr + 4);
-	u32 w2 = mv98dx_read(priv, addr + 8);
-
-	w0 &= ~PORT_VLAN_TRUNK;
-	w0 |= FIELD_PREP(PORT_VLAN_TRUNK, trunk);
-	mv98dx_write(priv, addr, w0);
-	mv98dx_write(priv, addr + 4, w1);
-	mv98dx_write(priv, addr + 8, w2);	/* commits the entry */
+	mv98dx_port_vlan_rmw(priv, port, PORT_VLAN_TRUNK,
+			     FIELD_PREP(PORT_VLAN_TRUNK, trunk));
 	mv98dx_rmw(priv, MV98DX_TRUNK_PORT_ID(port), TRUNK_PORT_ID(port, 0x7f),
 		   TRUNK_PORT_ID(port, trunk));
 }
@@ -1469,6 +1467,9 @@ static const struct dsa_switch_ops mv98dx_switch_ops = {
 	.port_setup_tc		= mv98dx_port_setup_tc,
 	.port_policer_add	= mv98dx_port_policer_add,
 	.port_policer_del	= mv98dx_port_policer_del,
+	.cls_flower_add		= mv98dx_cls_flower_add,
+	.cls_flower_del		= mv98dx_cls_flower_del,
+	.cls_flower_stats	= mv98dx_cls_flower_stats,
 	.get_stats64		= mv98dx_get_stats64,
 	.get_strings		= mv98dx_get_strings,
 	.get_ethtool_stats	= mv98dx_get_ethtool_stats,
@@ -1600,6 +1601,8 @@ static int mv98dx_probe(struct platform_device *pdev)
 	priv->standalone_vid = MV98DX_VID_UNAWARE - 1;
 	mutex_init(&priv->fdb_refs_lock);
 	mutex_init(&priv->police_lock);
+	mutex_init(&priv->port_vlan_lock);
+	mutex_init(&priv->tcam_lock);
 	priv->vlans = devm_kcalloc(dev, VLAN_N_VID, sizeof(*priv->vlans),
 				   GFP_KERNEL);
 	if (!priv->vlans)
