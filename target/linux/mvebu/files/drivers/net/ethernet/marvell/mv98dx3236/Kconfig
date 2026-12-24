@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MV98DX3236
+	tristate "Marvell Prestera 98DX3236 switch support"
+	depends on ARCH_MVEBU || COMPILE_TEST
+	depends on PLAT_ORION || COMPILE_TEST
+	depends on NET_SWITCHDEV && OF
+	depends on BRIDGE || BRIDGE=n
+	select PHYLINK
+	select PHY_COMMON_PROPS
+	help
+	  This driver supports the packet processor of the Marvell Prestera
+	  98DX3236 (Armada XP CPU with integrated switch), used for example
+	  in MikroTik CRS3xx switches. The CPU sends and receives frames
+	  through the SDMA engine of the packet processor; bridging, VLANs,
+	  link aggregation and tc rules are offloaded with switchdev.

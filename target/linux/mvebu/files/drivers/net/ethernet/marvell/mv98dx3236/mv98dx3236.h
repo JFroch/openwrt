@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Marvell Prestera 98DX3236 DSA switch driver
+ * Marvell Prestera 98DX3236 switch driver
  *
  * Copyright (C) 2026 Jan Froch
  */
@@ -8,21 +8,27 @@
 #define _MV98DX3236_H
 
 #include <linux/bitfield.h>
+#include <linux/hrtimer.h>
 #include <linux/if_vlan.h>
+#include <linux/netdevice.h>
+#include <linux/platform_device.h>
 #include <linux/mutex.h>
 #include <linux/phylink.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
-#include <net/dsa.h>
+#include <net/flow_offload.h>
+#include <net/pkt_cls.h>
+#include <net/pkt_sched.h>
+#include <net/switchdev.h>
 
-/* DSA port index space, CPU = 63 */
+/* hardware port number space (tag, tables), CPU = 63 */
 #define MV98DX_NUM_PORTS		64
 #define MV98DX_CPU_PORT		63
 /*
  * Port numbers 0-23 are the GE ports, 24-27 the 10G capable ones (CRS326:
- * 24 and 25, CRS305: 24-27). The DSA port index is the port number of the
- * DSA tag; its MAC is the same, unless the DT port node names another one
- * ("marvell,mac": the second SFP+ cage of the CRS326 is port 25 on MAC 28).
+ * 24 and 25, CRS305: 24-27). The port number is the one of the DSA tag; its
+ * MAC is the same, unless the DT port node names another one ("marvell,mac":
+ * the second SFP+ cage of the CRS326 is port 25 on MAC 28).
  */
 #define MV98DX_FRONT_PORTS	28
 #define MV98DX_SFP_PORTS		4	/* 24-27 */
@@ -550,13 +556,67 @@ struct mv98dx_chip_info {
 	unsigned int lane_offset;	/* SERDES lane = MAC - lane_offset */
 };
 
+/*
+ * A front port: its netdev and what it is part of. @bridge is set while the
+ * port (directly or through its LAG) is a port of an offloaded bridge.
+ */
+struct mv98dx_port {
+	struct mv98dx_priv *priv;
+	struct net_device *ndev;
+	struct device_node *np;
+	int index;			/* port number */
+	struct phylink *pl;
+	struct phylink_config pl_config;
+	struct net_device *bridge;
+	struct net_device *lag;		/* offloaded LAG (bond) it is in */
+	bool lag_tx_enabled;
+	u8 stp_state;
+	/* tc matchall rules: mirror and police */
+	unsigned long mirror_cookie;
+	bool mirror_ingress;
+	unsigned long police_cookie;
+};
+
+/* SDMA rings of the CPU port, see mv98dx3236_rxtx.c */
+struct mv98dx_desc;
+
+#define MV98DX_RX_QUEUES	8
+#define MV98DX_RX_RING		128
+#define MV98DX_TX_RING		256
+
+struct mv98dx_rx_ring {
+	struct mv98dx_desc *desc;
+	dma_addr_t desc_dma;
+	struct sk_buff *skb[MV98DX_RX_RING];
+	dma_addr_t dma[MV98DX_RX_RING];
+	unsigned int next;
+	struct sk_buff *jumbo;		/* multi descriptor frame in progress */
+	unsigned int jumbo_left;	/* bytes still to come */
+	bool jumbo_drop;		/* ... that is being dropped */
+};
+
+struct mv98dx_sdma {
+	struct net_device *napi_dev;	/* dummy netdev for the NAPI context */
+	struct napi_struct napi;
+	struct hrtimer poll_timer;
+	int irq;
+	bool running;
+	struct mv98dx_rx_ring rx[MV98DX_RX_QUEUES];
+	struct mv98dx_desc *tx_desc;
+	dma_addr_t tx_desc_dma;
+	struct sk_buff *tx_skb[MV98DX_TX_RING];
+	dma_addr_t tx_dma[MV98DX_TX_RING];
+	unsigned int tx_head, tx_tail;
+	spinlock_t tx_lock;		/* TX ring head/tail and descriptors */
+	unsigned int users;		/* open ports */
+};
+
 struct mv98dx_priv {
 	const struct mv98dx_chip_info *info;
 	struct device *dev;
 	void __iomem *regs;
 	spinlock_t compl_lock;	/* address completion register */
 	struct mutex smi_lock;
-	struct dsa_switch *ds;
 	struct mii_bus *smi[2];
 	/* MAC of each port (DT "marvell,mac") */
 	u8 port_mac[MV98DX_FRONT_PORTS];
@@ -623,6 +683,16 @@ struct mv98dx_priv {
 	/* rule counters in use, and their periodic collection */
 	DECLARE_BITMAP(tcam_counters, MV98DX_TCAM_LINES);
 	struct delayed_work tcam_work;
+	/* front ports (NULL: not in the DT) */
+	struct mv98dx_port *ports[MV98DX_FRONT_PORTS];
+	struct mv98dx_sdma sdma;
+	u8 switch_id[ETH_ALEN];		/* port parent ID */
+	/* offloaded LAGs by trunk number (1..MV98DX_MAX_LAGS) */
+	struct net_device *lags[MV98DX_MAX_LAGS + 1];
+	struct notifier_block netdev_nb;
+	struct notifier_block switchdev_nb;
+	struct notifier_block switchdev_blocking_nb;
+	struct workqueue_struct *wq;	/* ordered: deferred FDB events */
 };
 
 static inline int mv98dx_port_to_mac(struct mv98dx_priv *priv, int port)
@@ -644,12 +714,12 @@ void mv98dx_port_vlan_rmw(struct mv98dx_priv *priv, int port, u32 clr,
 
 void mv98dx_tcam_init(struct mv98dx_priv *priv);
 void mv98dx_tcam_cleanup(struct mv98dx_priv *priv);
-int mv98dx_cls_flower_add(struct dsa_switch *ds, int port,
-			  struct flow_cls_offload *cls, bool ingress);
-int mv98dx_cls_flower_del(struct dsa_switch *ds, int port,
-			  struct flow_cls_offload *cls, bool ingress);
-int mv98dx_cls_flower_stats(struct dsa_switch *ds, int port,
-			    struct flow_cls_offload *cls, bool ingress);
+int mv98dx_cls_flower_add(struct mv98dx_priv *priv, int port,
+			  struct flow_cls_offload *cls);
+int mv98dx_cls_flower_del(struct mv98dx_priv *priv, int port,
+			  struct flow_cls_offload *cls);
+int mv98dx_cls_flower_stats(struct mv98dx_priv *priv, int port,
+			    struct flow_cls_offload *cls);
 
 int mv98dx_mdio_register(struct mv98dx_priv *priv);
 
@@ -661,13 +731,14 @@ int mv98dx_fdb_flush_port(struct mv98dx_priv *priv, int port);
 int mv98dx_fdb_write_mc(struct mv98dx_priv *priv, const unsigned char *addr,
 			u16 vid, u16 vidx, bool del);
 void mv98dx_port_apply_mtu(struct mv98dx_priv *priv, int port);
-int mv98dx_port_change_mtu(struct dsa_switch *ds, int port, int new_mtu);
-int mv98dx_port_max_mtu(struct dsa_switch *ds, int port);
+int mv98dx_port_change_mtu(struct mv98dx_priv *priv, int port, int new_mtu);
 int mv98dx_fdb_set_ageing(struct mv98dx_priv *priv, unsigned int msecs);
 int mv98dx_fdb_write(struct mv98dx_priv *priv, const unsigned char *addr,
 		     u16 vid, int port, bool del);
+typedef int mv98dx_fdb_dump_cb_t(const unsigned char *addr, u16 vid,
+				 bool is_static, void *data);
 int mv98dx_fdb_dump(struct mv98dx_priv *priv, int port, unsigned int trunk,
-		    dsa_fdb_dump_cb_t *cb, void *data);
+		    mv98dx_fdb_dump_cb_t *cb, void *data);
 
 void mv98dx_sfp_pcs_setup(struct mv98dx_priv *priv);
 int mv98dx_sfp_rx_train(struct mv98dx_priv *priv, int port, bool apply);
@@ -677,8 +748,7 @@ int mv98dx_sfp_port_init(struct mv98dx_priv *priv, int port,
 			 phy_interface_t interface);
 
 extern const struct phylink_mac_ops mv98dx_phylink_mac_ops;
-void mv98dx_phylink_get_caps(struct dsa_switch *ds, int port,
-			     struct phylink_config *config);
+void mv98dx_phylink_get_caps(int port, struct phylink_config *config);
 void mv98dx_led_init(struct mv98dx_priv *priv);
 void mv98dx_port_led(struct mv98dx_priv *priv, int port, bool on);
 void mv98dx_port_led_10g(struct mv98dx_priv *priv, int port, bool on);
@@ -686,16 +756,82 @@ void mv98dx_port_speed_set(struct mv98dx_priv *priv, int port, int speed);
 void mv98dx_led_start(struct mv98dx_priv *priv);
 int mv98dx_stats_init(struct mv98dx_priv *priv);
 u64 mv98dx_stats_poll(struct mv98dx_priv *priv, int port);
-void mv98dx_get_stats64(struct dsa_switch *ds, int port,
+void mv98dx_get_stats64(struct mv98dx_priv *priv, int port,
 			struct rtnl_link_stats64 *s);
-void mv98dx_get_strings(struct dsa_switch *ds, int port, u32 stringset,
-			u8 *data);
-void mv98dx_get_ethtool_stats(struct dsa_switch *ds, int port, u64 *data);
-int mv98dx_get_sset_count(struct dsa_switch *ds, int port, int sset);
-void mv98dx_get_pause_stats(struct dsa_switch *ds, int port,
+void mv98dx_get_strings(u32 stringset, u8 *data);
+void mv98dx_get_ethtool_stats(struct mv98dx_priv *priv, int port, u64 *data);
+int mv98dx_get_sset_count(int sset);
+void mv98dx_get_pause_stats(struct mv98dx_priv *priv, int port,
 			    struct ethtool_pause_stats *pause_stats);
 void mv98dx_led_stop(struct mv98dx_priv *priv);
-int mv98dx_port_enable(struct dsa_switch *ds, int port, struct phy_device *phy);
-void mv98dx_port_disable(struct dsa_switch *ds, int port);
+void mv98dx_port_enable(struct mv98dx_priv *priv, int port);
+void mv98dx_port_disable(struct mv98dx_priv *priv, int port);
+
+/* switching state (mv98dx3236_main.c), called with the RTNL held */
+void mv98dx_port_bridge_join(struct mv98dx_port *p, struct net_device *br);
+void mv98dx_port_bridge_leave(struct mv98dx_port *p);
+void mv98dx_port_stp_state_set(struct mv98dx_port *p, u8 state);
+int mv98dx_port_vlan_filtering(struct mv98dx_port *p, bool vlan_filtering);
+int mv98dx_port_vlan_protocol(struct mv98dx_port *p, u16 proto);
+int mv98dx_port_vlan_add(struct mv98dx_port *p, u16 vid, u16 flags);
+int mv98dx_port_vlan_del(struct mv98dx_port *p, u16 vid);
+void mv98dx_host_vlan_set(struct mv98dx_priv *priv, u16 vid, bool host);
+int mv98dx_port_fdb_add(struct mv98dx_priv *priv, int port,
+			const unsigned char *addr, u16 vid);
+int mv98dx_port_fdb_del(struct mv98dx_priv *priv, int port,
+			const unsigned char *addr, u16 vid);
+int mv98dx_port_mdb_add(struct mv98dx_priv *priv, int port,
+			const unsigned char *addr, u16 vid);
+int mv98dx_port_mdb_del(struct mv98dx_priv *priv, int port,
+			const unsigned char *addr, u16 vid);
+int mv98dx_port_bridge_flags(struct mv98dx_port *p, unsigned long mask,
+			     unsigned long val);
+int mv98dx_port_fast_age(struct mv98dx_port *p);
+int mv98dx_set_ageing_time(struct mv98dx_priv *priv, unsigned int msecs);
+int mv98dx_lag_join(struct mv98dx_port *p, struct net_device *lag,
+		    struct netdev_lag_upper_info *info,
+		    struct netlink_ext_ack *extack);
+void mv98dx_lag_leave(struct mv98dx_port *p);
+void mv98dx_lag_change(struct mv98dx_port *p);
+int mv98dx_lag_id(struct mv98dx_priv *priv, struct net_device *lag);
+int mv98dx_port_mirror_add(struct mv98dx_priv *priv, int port, int to,
+			   bool ingress, struct netlink_ext_ack *extack);
+void mv98dx_port_mirror_del(struct mv98dx_priv *priv, int port, bool ingress);
+int mv98dx_port_policer_add(struct mv98dx_priv *priv, int port,
+			    const struct flow_action_police *policer,
+			    struct netlink_ext_ack *extack);
+void mv98dx_port_policer_del(struct mv98dx_priv *priv, int port);
+int mv98dx_setup_tbf(struct mv98dx_priv *priv, int port,
+		     struct tc_tbf_qopt_offload *qopt);
+int mv98dx_hw_setup(struct mv98dx_priv *priv);
+void mv98dx_hw_teardown(struct mv98dx_priv *priv);
+
+/* CPU port (mv98dx3236_rxtx.c) */
+int mv98dx_sdma_init(struct mv98dx_priv *priv, struct platform_device *pdev);
+void mv98dx_sdma_exit(struct mv98dx_priv *priv);
+int mv98dx_sdma_open(struct mv98dx_priv *priv);
+void mv98dx_sdma_stop(struct mv98dx_priv *priv);
+netdev_tx_t mv98dx_port_xmit(struct sk_buff *skb, struct net_device *ndev);
+/* DSA tag on frames to and from the CPU */
+#define MV98DX_TAG_LEN		8
+/* largest frame the SDMA receives, with the tag */
+#define MV98DX_RX_MAX_LEN	(10240 + 16)
+
+/* port netdevs (mv98dx3236_netdev.c) */
+int mv98dx_ports_create(struct mv98dx_priv *priv);
+int mv98dx_ports_register(struct mv98dx_priv *priv);
+void mv98dx_ports_destroy(struct mv98dx_priv *priv);
+bool mv98dx_netdev_check(const struct net_device *dev);
+struct mv98dx_port *mv98dx_port_of(const struct net_device *dev);
+void mv98dx_ports_wake(struct mv98dx_priv *priv);
+void mv98dx_ports_stop_queues(struct mv98dx_priv *priv);
+
+/* switchdev (mv98dx3236_switchdev.c) */
+int mv98dx_switchdev_init(struct mv98dx_priv *priv);
+void mv98dx_switchdev_exit(struct mv98dx_priv *priv);
+
+/* tc (mv98dx3236_tc.c) */
+int mv98dx_port_setup_tc(struct net_device *ndev, enum tc_setup_type type,
+			 void *type_data);
 
 #endif

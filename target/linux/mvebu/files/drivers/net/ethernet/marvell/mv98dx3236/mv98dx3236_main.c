@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Marvell Prestera 98DX3236 DSA switch driver
+ * Marvell Prestera 98DX3236 switch driver
  *
  * The packet processor is integrated with an ARMv7 (Armada XP class) CPU.
- * The CPU reaches the switch through the SDMA based CPU port, which is
- * driven by the mv98dx3236-cpu-eth conduit driver. Frames to/from the CPU carry
- * an 8 byte DSA tag handled by the "mv98dx3236" DSA tagger.
+ * The CPU sends and receives frames through the SDMA engine of the packet
+ * processor (mv98dx3236_rxtx.c); they carry an 8 byte DSA tag that names the
+ * front port. Each front port is a netdev; bridging, VLANs, FDB, LAGs and tc
+ * rules are offloaded through switchdev (mv98dx3236_switchdev.c). This file
+ * holds the register access, the switching state and the probe.
  *
  * Register names and fields follow public Marvell sources where they exist
  * (mvpp2, TF-A COMPHY, the Prestera switchdev driver). Everything else comes
@@ -31,6 +33,7 @@
 #include <linux/refcount.h>
 #include <linux/slab.h>
 #include <net/pkt_cls.h>
+#include <net/switchdev.h>
 #include <net/pkt_sched.h>
 
 #include <dt-bindings/leds/common.h>
@@ -162,12 +165,6 @@ static void mv98dx_vlan_write(struct mv98dx_priv *priv, u16 vid, u32 flags,
 #define MV98DX_VLAN_W2(cmd) \
 	(FIELD_PREP(VLAN_W2_BC_A, cmd) | FIELD_PREP(VLAN_W2_BC_B, cmd))
 
-static enum dsa_tag_protocol
-mv98dx_get_tag_protocol(struct dsa_switch *ds, int port,
-			enum dsa_tag_protocol mprot)
-{
-	return DSA_TAG_PROTO_MV98DX3236;
-}
 
 /*
  * @force: assign the PVID to tagged frames as well (standalone ports and VLAN
@@ -194,8 +191,7 @@ static void mv98dx_port_learning(struct mv98dx_priv *priv, int port, bool learn)
 }
 
 /*
- * Port modes and VLANs. The hardware puts every frame into a VLAN; only one
- * bridge is offloaded (further bridges are left to software by DSA), so the
+ * Port modes and VLANs. The hardware puts every frame into a VLAN; the
  * driver needs no VIDs a user could want:
  *
  *  - standalone ports share one VID that is not used otherwise
@@ -223,28 +219,30 @@ static void mv98dx_standalone_vid_update(struct mv98dx_priv *priv);
 static void mv98dx_src_masks_sync(struct mv98dx_priv *priv);
 static void mv98dx_port_stg_set(struct mv98dx_priv *priv, int port, u8 state);
 
-static bool mv98dx_port_aware(struct mv98dx_priv *priv, struct dsa_port *dp)
+#define mv98dx_for_each_port(priv, p, i)				\
+	for ((i) = 0; (i) < MV98DX_FRONT_PORTS; (i)++)			\
+		if (((p) = (priv)->ports[(i)]))
+
+static bool mv98dx_port_aware(struct mv98dx_priv *priv, struct mv98dx_port *p)
 {
-	return dp->bridge && test_bit(dp->index, &priv->vlan_aware);
+	return p->bridge && test_bit(p->index, &priv->vlan_aware);
 }
 
 /* recompute and write the hardware entry of one VLAN */
 static void mv98dx_vid_sync(struct mv98dx_priv *priv, u16 vid)
 {
 	struct mv98dx_vlan *v = &priv->vlans[vid];
-	struct dsa_switch *ds = priv->ds;
 	u32 members = 0, tagged = 0, w0 = 0, w2 = 0, cmd, ipmc_cmd;
-	struct dsa_port *dp;
+	struct mv98dx_port *p;
+	int i;
 
-	dsa_switch_for_each_user_port(dp, ds) {
-		u32 bit = BIT(dp->index);
+	mv98dx_for_each_port(priv, p, i) {
+		u32 bit = BIT(i);
 
-		if (dp->index >= MV98DX_FRONT_PORTS)
-			continue;
-		if (!dp->bridge) {
+		if (!p->bridge) {
 			if (vid == priv->standalone_vid)
 				members |= bit;
-		} else if (mv98dx_port_aware(priv, dp)) {
+		} else if (mv98dx_port_aware(priv, p)) {
 			if (vid < VLAN_N_VID && (v->members & bit)) {
 				members |= bit;
 				if (!(v->untagged & bit))
@@ -296,11 +294,11 @@ static void mv98dx_port_vids_sync(struct mv98dx_priv *priv, int port)
 /* PVID, PVID forcing and ingress filtering for the port's current mode */
 static void mv98dx_port_apply_mode(struct mv98dx_priv *priv, int port)
 {
-	struct dsa_port *dp = dsa_to_port(priv->ds, port);
-	bool aware = mv98dx_port_aware(priv, dp);
+	struct mv98dx_port *p = priv->ports[port];
+	bool aware = mv98dx_port_aware(priv, p);
 	u16 pvid;
 
-	if (!dp->bridge) {
+	if (!p->bridge) {
 		pvid = priv->standalone_vid;
 	} else if (!aware) {
 		pvid = MV98DX_VID_UNAWARE;
@@ -347,42 +345,38 @@ static void mv98dx_port_set_tpid(struct mv98dx_priv *priv, int port, bool ad)
 	assign_bit(port, &priv->qinq, ad);
 }
 
-static int mv98dx_port_vlan_protocol(struct dsa_switch *ds, int port,
-				     u16 proto, struct netlink_ext_ack *extack)
+int mv98dx_port_vlan_protocol(struct mv98dx_port *p, u16 proto)
 {
 	if (proto != ETH_P_8021Q && proto != ETH_P_8021AD)
 		return -EOPNOTSUPP;
-	mv98dx_port_set_tpid(ds->priv, port, proto == ETH_P_8021AD);
+	mv98dx_port_set_tpid(p->priv, p->index, proto == ETH_P_8021AD);
 	return 0;
 }
 
-static int mv98dx_port_bridge_join(struct dsa_switch *ds, int port,
-				   struct dsa_bridge bridge,
-				 bool *tx_fwd_offload,
-				 struct netlink_ext_ack *extack)
+void mv98dx_port_bridge_join(struct mv98dx_port *p, struct net_device *br)
 {
-	struct mv98dx_priv *priv = ds->priv;
+	struct mv98dx_priv *priv = p->priv;
+	int port = p->index;
 	u16 proto = ETH_P_8021Q;
 
-	br_vlan_get_proto(bridge.dev, &proto);
+	br_vlan_get_proto(br, &proto);
 	mv98dx_port_set_tpid(priv, port, proto == ETH_P_8021AD);
+	assign_bit(port, &priv->vlan_aware, br_vlan_enabled(br));
 
-	/* dp->bridge is already set */
+	p->bridge = br;
 	mv98dx_port_apply_mode(priv, port);
 	mv98dx_port_vids_sync(priv, port);
 	mv98dx_standalone_vid_update(priv);
 	mv98dx_src_masks_sync(priv);
-
-	return 0;
 }
 
-static void mv98dx_port_bridge_leave(struct dsa_switch *ds, int port,
-				     struct dsa_bridge bridge)
+void mv98dx_port_bridge_leave(struct mv98dx_port *p)
 {
-	struct mv98dx_priv *priv = ds->priv;
+	struct mv98dx_priv *priv = p->priv;
+	int port = p->index;
 	u16 vid;
 
-	/* dp->bridge is already cleared */
+	p->bridge = NULL;
 	clear_bit(port, &priv->vlan_aware);
 	priv->pvid[port] = 0;
 	for (vid = 1; vid < VLAN_N_VID; vid++) {
@@ -397,6 +391,7 @@ static void mv98dx_port_bridge_leave(struct dsa_switch *ds, int port,
 
 	mv98dx_port_set_tpid(priv, port, false);
 	mv98dx_port_learning(priv, port, false);
+	p->stp_state = BR_STATE_FORWARDING;
 	mv98dx_port_stg_set(priv, port, BR_STATE_FORWARDING);
 	mv98dx_standalone_vid_update(priv);
 	mv98dx_port_apply_mode(priv, port);
@@ -418,9 +413,9 @@ static void mv98dx_port_bridge_leave(struct dsa_switch *ds, int port,
  * software, the switch would forward them and can close a loop. Blocking
  * keeps LACP and BPDU frames trapped to the CPU.
  */
-static bool mv98dx_port_lag_inactive(const struct dsa_port *dp)
+static bool mv98dx_port_lag_inactive(const struct mv98dx_port *p)
 {
-	return dp->lag && !dp->lag_tx_enabled;
+	return p->lag && !p->lag_tx_enabled;
 }
 
 static void mv98dx_port_stg_set(struct mv98dx_priv *priv, int port, u8 state)
@@ -438,9 +433,9 @@ static void mv98dx_port_stg_set(struct mv98dx_priv *priv, int port, u8 state)
 		val = STG_BLOCKING;
 		break;
 	}
-	if (!dsa_to_port(priv->ds, port)->bridge)
+	if (!priv->ports[port]->bridge)
 		val = STG_DISABLED;
-	else if (mv98dx_port_lag_inactive(dsa_to_port(priv->ds, port)))
+	else if (mv98dx_port_lag_inactive(priv->ports[port]))
 		val = STG_BLOCKING;
 
 	priv->stg &= ~((u64)3 << (2 * port));
@@ -449,41 +444,39 @@ static void mv98dx_port_stg_set(struct mv98dx_priv *priv, int port, u8 state)
 	mv98dx_write(priv, MV98DX_STG_ENTRY(0) + 4, upper_32_bits(priv->stg));
 }
 
-static void mv98dx_port_stp_state_set(struct dsa_switch *ds, int port, u8 state)
+void mv98dx_port_stp_state_set(struct mv98dx_port *p, u8 state)
 {
-	struct dsa_port *dp = dsa_to_port(ds, port);
-	struct mv98dx_priv *priv = ds->priv;
+	struct mv98dx_priv *priv = p->priv;
 
-	mv98dx_port_learning(priv, port, dp->bridge &&
-			     !mv98dx_port_lag_inactive(dp) &&
-			   (state == BR_STATE_LEARNING ||
-			    state == BR_STATE_FORWARDING));
-	mv98dx_port_stg_set(priv, port, state);
+	p->stp_state = state;
+	mv98dx_port_learning(priv, p->index, p->bridge &&
+			     !mv98dx_port_lag_inactive(p) &&
+			     (state == BR_STATE_LEARNING ||
+			      state == BR_STATE_FORWARDING));
+	mv98dx_port_stg_set(priv, p->index, state);
 }
 
-static void mv98dx_port_fast_age(struct dsa_switch *ds, int port)
+int mv98dx_port_fast_age(struct mv98dx_port *p)
 {
-	mv98dx_fdb_flush_port(ds->priv, port);
+	return mv98dx_fdb_flush_port(p->priv, p->index);
 }
 
-static int mv98dx_set_ageing_time(struct dsa_switch *ds, unsigned int msecs)
+int mv98dx_set_ageing_time(struct mv98dx_priv *priv, unsigned int msecs)
 {
-	return mv98dx_fdb_set_ageing(ds->priv, msecs);
+	if (msecs < MV98DX_AGEING_MIN_MS || msecs > MV98DX_AGEING_MAX_MS)
+		return -ERANGE;
+	return mv98dx_fdb_set_ageing(priv, msecs);
 }
 
-static int mv98dx_port_vlan_filtering(struct dsa_switch *ds, int port,
-				      bool vlan_filtering,
-				    struct netlink_ext_ack *extack)
+int mv98dx_port_vlan_filtering(struct mv98dx_port *p, bool vlan_filtering)
 {
-	struct mv98dx_priv *priv = ds->priv;
+	struct mv98dx_priv *priv = p->priv;
+	int port = p->index;
 
 	if (vlan_filtering == test_bit(port, &priv->vlan_aware))
 		return 0;
 
-	if (vlan_filtering)
-		set_bit(port, &priv->vlan_aware);
-	else
-		clear_bit(port, &priv->vlan_aware);
+	assign_bit(port, &priv->vlan_aware, vlan_filtering);
 
 	mv98dx_port_apply_mode(priv, port);
 	mv98dx_port_vids_sync(priv, port);
@@ -494,66 +487,59 @@ static int mv98dx_port_vlan_filtering(struct dsa_switch *ds, int port,
 	return 0;
 }
 
-static int mv98dx_port_vlan_add(struct dsa_switch *ds, int port,
-				const struct switchdev_obj_port_vlan *vlan,
-			      struct netlink_ext_ack *extack)
+/* VLAN of the bridge itself: flood copies for the CPU */
+void mv98dx_host_vlan_set(struct mv98dx_priv *priv, u16 vid, bool host)
 {
-	struct mv98dx_priv *priv = ds->priv;
+	if (!vid || vid >= VLAN_N_VID - 1)
+		return;
+	priv->vlans[vid].host = host;
+	mv98dx_vid_sync(priv, vid);
+}
+
+int mv98dx_port_vlan_add(struct mv98dx_port *p, u16 vid, u16 flags)
+{
+	struct mv98dx_priv *priv = p->priv;
+	int port = p->index;
 	struct mv98dx_vlan *v;
 
-	if (!vlan->vid || vlan->vid >= VLAN_N_VID - 1)
+	if (!vid || vid >= VLAN_N_VID - 1)
 		return 0;
-	v = &priv->vlans[vlan->vid];
-	/* host VLAN (DSA refcounts it): flood copies for the CPU */
-	if (dsa_is_cpu_port(ds, port)) {
-		v->host = true;
-		mv98dx_vid_sync(priv, vlan->vid);
-		return 0;
-	}
-	if (port >= MV98DX_FRONT_PORTS)
-		return 0;
+	v = &priv->vlans[vid];
 
 	v->members |= BIT(port);
-	if (vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED)
+	if (flags & BRIDGE_VLAN_INFO_UNTAGGED)
 		v->untagged |= BIT(port);
 	else
 		v->untagged &= ~BIT(port);
 
-	if (vlan->flags & BRIDGE_VLAN_INFO_PVID)
-		priv->pvid[port] = vlan->vid;
-	else if (priv->pvid[port] == vlan->vid)
+	if (flags & BRIDGE_VLAN_INFO_PVID)
+		priv->pvid[port] = vid;
+	else if (priv->pvid[port] == vid)
 		priv->pvid[port] = 0;
 
 	mv98dx_standalone_vid_update(priv);
-	mv98dx_vid_sync(priv, vlan->vid);
+	mv98dx_vid_sync(priv, vid);
 	mv98dx_port_apply_mode(priv, port);
 
 	return 0;
 }
 
-static int mv98dx_port_vlan_del(struct dsa_switch *ds, int port,
-				const struct switchdev_obj_port_vlan *vlan)
+int mv98dx_port_vlan_del(struct mv98dx_port *p, u16 vid)
 {
-	struct mv98dx_priv *priv = ds->priv;
+	struct mv98dx_priv *priv = p->priv;
+	int port = p->index;
 	struct mv98dx_vlan *v;
 
-	if (!vlan->vid || vlan->vid >= VLAN_N_VID - 1)
+	if (!vid || vid >= VLAN_N_VID - 1)
 		return 0;
-	v = &priv->vlans[vlan->vid];
-	if (dsa_is_cpu_port(ds, port)) {
-		v->host = false;
-		mv98dx_vid_sync(priv, vlan->vid);
-		return 0;
-	}
-	if (port >= MV98DX_FRONT_PORTS)
-		return 0;
+	v = &priv->vlans[vid];
 
 	v->members &= ~BIT(port);
 	v->untagged &= ~BIT(port);
-	if (priv->pvid[port] == vlan->vid)
+	if (priv->pvid[port] == vid)
 		priv->pvid[port] = 0;
 
-	mv98dx_vid_sync(priv, vlan->vid);
+	mv98dx_vid_sync(priv, vid);
 	mv98dx_port_apply_mode(priv, port);
 	mv98dx_standalone_vid_update(priv);
 
@@ -561,70 +547,57 @@ static int mv98dx_port_vlan_del(struct dsa_switch *ds, int port,
 }
 
 /*
- * Hardware VID of an FDB entry, independent of the bridge's current VLAN
- * mode (DSA does not replay entries when vlan_filtering changes): VID 0
+ * Hardware VID of a bridge FDB/MDB entry, independent of the bridge's current
+ * VLAN mode (entries are not replayed when vlan_filtering changes): VID 0
  * entries go to the internal VID of the VLAN unaware bridge, all others to
- * their own VID.
+ * their own VID. Standalone ports need no entries: their VID traps all
+ * frames to the CPU.
  */
-static bool mv98dx_db_vid(struct mv98dx_priv *priv, struct dsa_db db, u16 vid,
-			  u16 *hw_vid)
+static bool mv98dx_db_vid(u16 vid, u16 *hw_vid)
 {
-	switch (db.type) {
-	case DSA_DB_PORT:
-		*hw_vid = priv->standalone_vid;
-		return true;
-	case DSA_DB_BRIDGE:
-		*hw_vid = vid ? vid : MV98DX_VID_UNAWARE;
-		return vid < VLAN_N_VID - 1;
-	default:
-		return false;
-	}
+	*hw_vid = vid ? vid : MV98DX_VID_UNAWARE;
+	return vid < VLAN_N_VID - 1;
 }
 
 /*
- * Several DSA databases can map to one hardware entry (all standalone ports
- * share priv->standalone_vid and the same MAC address), so hardware entries are
- * reference counted per (address, VID, port).
+ * Several bridge ports can add the same hardware entry (host addresses come
+ * for each port), so hardware entries are reference counted per (address,
+ * VID, port).
  */
 struct mv98dx_fdb_ref {
 	struct list_head list;
 	unsigned char addr[ETH_ALEN];
 	u16 vid;
 	int port;
-	bool standalone;	/* follows priv->standalone_vid */
 	refcount_t refcount;
 };
 
-/* @standalone < 0: match either kind */
 static struct mv98dx_fdb_ref *mv98dx_fdb_ref_find(struct mv98dx_priv *priv,
 						  const unsigned char *addr,
-					      u16 vid, int port, int standalone)
+						  u16 vid, int port)
 {
 	struct mv98dx_fdb_ref *r;
 
 	list_for_each_entry(r, &priv->fdb_refs, list)
 		if (r->vid == vid && r->port == port &&
-		    (standalone < 0 || r->standalone == standalone) &&
 		    ether_addr_equal(r->addr, addr))
 			return r;
 	return NULL;
 }
 
-static int mv98dx_port_fdb_add(struct dsa_switch *ds, int port,
-			       const unsigned char *addr, u16 vid,
-			     struct dsa_db db)
+/* static entry to a front port or (host address) to the CPU port */
+int mv98dx_port_fdb_add(struct mv98dx_priv *priv, int port,
+			const unsigned char *addr, u16 vid)
 {
-	struct mv98dx_priv *priv = ds->priv;
 	struct mv98dx_fdb_ref *r;
 	u16 hw_vid;
 	int ret = 0;
 
-	if (!mv98dx_db_vid(priv, db, vid, &hw_vid))
+	if (!mv98dx_db_vid(vid, &hw_vid))
 		return 0;
 
 	mutex_lock(&priv->fdb_refs_lock);
-	r = mv98dx_fdb_ref_find(priv, addr, hw_vid, port,
-				db.type == DSA_DB_PORT);
+	r = mv98dx_fdb_ref_find(priv, addr, hw_vid, port);
 	if (r) {
 		refcount_inc(&r->refcount);
 		goto out;
@@ -642,7 +615,6 @@ static int mv98dx_port_fdb_add(struct dsa_switch *ds, int port,
 	ether_addr_copy(r->addr, addr);
 	r->vid = hw_vid;
 	r->port = port;
-	r->standalone = db.type == DSA_DB_PORT;
 	refcount_set(&r->refcount, 1);
 	list_add(&r->list, &priv->fdb_refs);
 out:
@@ -650,52 +622,28 @@ out:
 	return ret;
 }
 
-static int mv98dx_port_fdb_del(struct dsa_switch *ds, int port,
-			       const unsigned char *addr, u16 vid,
-			     struct dsa_db db)
+int mv98dx_port_fdb_del(struct mv98dx_priv *priv, int port,
+			const unsigned char *addr, u16 vid)
 {
-	struct mv98dx_priv *priv = ds->priv;
 	struct mv98dx_fdb_ref *r;
 	u16 hw_vid;
 	int ret = 0;
 
-	if (!mv98dx_db_vid(priv, db, vid, &hw_vid))
+	if (!mv98dx_db_vid(vid, &hw_vid))
 		return 0;
 
 	mutex_lock(&priv->fdb_refs_lock);
-	r = mv98dx_fdb_ref_find(priv, addr, hw_vid, port,
-				db.type == DSA_DB_PORT);
+	r = mv98dx_fdb_ref_find(priv, addr, hw_vid, port);
 	if (r) {
 		if (!refcount_dec_and_test(&r->refcount))
 			goto out;
 		list_del(&r->list);
 		kfree(r);
 	}
-	/* the hardware entry may still be needed by the other kind */
-	if (!mv98dx_fdb_ref_find(priv, addr, hw_vid, port, -1))
-		ret = mv98dx_fdb_write(priv, addr, hw_vid, port, true);
+	ret = mv98dx_fdb_write(priv, addr, hw_vid, port, true);
 out:
 	mutex_unlock(&priv->fdb_refs_lock);
 	return ret;
-}
-
-/* entries learned on a LAG are reported once, for its first member port */
-static int mv98dx_port_fdb_dump(struct dsa_switch *ds, int port,
-				dsa_fdb_dump_cb_t *cb, void *data)
-{
-	struct dsa_port *dp, *first = NULL;
-	struct dsa_lag *lag = dsa_to_port(ds, port)->lag;
-
-	if (lag) {
-		dsa_lag_foreach_port(dp, ds->dst, lag) {
-			first = dp;
-			break;
-		}
-	}
-	return mv98dx_fdb_dump(ds->priv, port,
-			       first && first->ds == ds && first->index == port ?
-			       lag->id : 0,
-			       cb, data);
 }
 
 /*
@@ -717,22 +665,20 @@ static u32 mv98dx_vidx_bit(int port)
 	return port == MV98DX_CPU_PORT ? BIT(0) : BIT(port + 1);
 }
 
-static int mv98dx_port_mdb_add(struct dsa_switch *ds, int port,
-			       const struct switchdev_obj_port_mdb *mdb,
-			     struct dsa_db db)
+/* @port: front port, or MV98DX_CPU_PORT for a host join */
+int mv98dx_port_mdb_add(struct mv98dx_priv *priv, int port,
+			const unsigned char *addr, u16 vid)
 {
-	struct mv98dx_priv *priv = ds->priv;
 	struct mv98dx_mdb *m;
 	u16 hw_vid;
 	int ret = 0;
 
-	if (db.type != DSA_DB_BRIDGE ||
-	    !mv98dx_db_vid(priv, db, mdb->vid, &hw_vid))
+	if (!mv98dx_db_vid(vid, &hw_vid))
 		return 0;
 
 	mutex_lock(&priv->fdb_refs_lock);
 	list_for_each_entry(m, &priv->mdbs, list)
-		if (m->vid == hw_vid && ether_addr_equal(m->addr, mdb->addr))
+		if (m->vid == hw_vid && ether_addr_equal(m->addr, addr))
 			goto found;
 
 	m = kzalloc(sizeof(*m), GFP_KERNEL);
@@ -748,7 +694,7 @@ static int mv98dx_port_mdb_add(struct dsa_switch *ds, int port,
 		ret = -ENOSPC;
 		goto out;
 	}
-	ether_addr_copy(m->addr, mdb->addr);
+	ether_addr_copy(m->addr, addr);
 	m->vid = hw_vid;
 	m->ports = mv98dx_vidx_bit(port);
 	mv98dx_write(priv, MV98DX_VIDX_ENTRY(m->vidx), m->ports);
@@ -770,22 +716,19 @@ out:
 	return ret;
 }
 
-static int mv98dx_port_mdb_del(struct dsa_switch *ds, int port,
-			       const struct switchdev_obj_port_mdb *mdb,
-			     struct dsa_db db)
+int mv98dx_port_mdb_del(struct mv98dx_priv *priv, int port,
+			const unsigned char *addr, u16 vid)
 {
-	struct mv98dx_priv *priv = ds->priv;
 	struct mv98dx_mdb *m;
 	u16 hw_vid;
 	int ret = 0;
 
-	if (db.type != DSA_DB_BRIDGE ||
-	    !mv98dx_db_vid(priv, db, mdb->vid, &hw_vid))
+	if (!mv98dx_db_vid(vid, &hw_vid))
 		return 0;
 
 	mutex_lock(&priv->fdb_refs_lock);
 	list_for_each_entry(m, &priv->mdbs, list) {
-		if (m->vid != hw_vid || !ether_addr_equal(m->addr, mdb->addr))
+		if (m->vid != hw_vid || !ether_addr_equal(m->addr, addr))
 			continue;
 		m->ports &= ~mv98dx_vidx_bit(port);
 		if (m->ports) {
@@ -812,12 +755,13 @@ static int mv98dx_port_mdb_del(struct dsa_switch *ds, int port,
 /* highest VID that neither the bridge (as VLAN) nor its unaware mode uses */
 static u16 mv98dx_pick_standalone_vid(struct mv98dx_priv *priv)
 {
-	struct dsa_port *dp;
+	struct mv98dx_port *p;
 	bool aware = false;
 	u16 vid;
+	int i;
 
-	dsa_switch_for_each_user_port(dp, priv->ds)
-		if (mv98dx_port_aware(priv, dp))
+	mv98dx_for_each_port(priv, p, i)
+		if (mv98dx_port_aware(priv, p))
 			aware = true;
 
 	for (vid = MV98DX_VID_UNAWARE - 1; vid > 0; vid--)
@@ -833,40 +777,28 @@ static u16 mv98dx_pick_standalone_vid(struct mv98dx_priv *priv)
 static void mv98dx_standalone_vid_update(struct mv98dx_priv *priv)
 {
 	u16 old = priv->standalone_vid, new = mv98dx_pick_standalone_vid(priv);
-	struct mv98dx_fdb_ref *r;
-	struct dsa_port *dp;
+	struct mv98dx_port *p;
+	int i;
 
 	if (new == old)
 		return;
 
 	priv->standalone_vid = new;
-	dsa_switch_for_each_user_port(dp, priv->ds)
-		if (dp->index < MV98DX_FRONT_PORTS && !dp->bridge)
-			mv98dx_port_apply_mode(priv, dp->index);
+	mv98dx_for_each_port(priv, p, i)
+		if (!p->bridge)
+			mv98dx_port_apply_mode(priv, i);
 	mv98dx_vid_sync(priv, new);
 	mv98dx_vid_sync(priv, old);
-
-	mutex_lock(&priv->fdb_refs_lock);
-	list_for_each_entry(r, &priv->fdb_refs, list) {
-		if (!r->standalone)
-			continue;
-		r->vid = new;
-		mv98dx_fdb_write(priv, r->addr, new, r->port, false);
-		/* the old VID may now be a bridge VLAN with its own entry */
-		if (!mv98dx_fdb_ref_find(priv, r->addr, old, r->port, -1))
-			mv98dx_fdb_write(priv, r->addr, old, r->port, true);
-	}
-	mutex_unlock(&priv->fdb_refs_lock);
 }
 
 static void mv98dx_lag_init(struct mv98dx_priv *priv);
 static void mv98dx_port_tb_set(struct mv98dx_priv *priv, int port,
 			       u64 rate_bytes_ps);
 
-static int mv98dx_setup(struct dsa_switch *ds)
+/* hardware init; the ports start standalone */
+int mv98dx_hw_setup(struct mv98dx_priv *priv)
 {
-	struct mv98dx_priv *priv = ds->priv;
-	struct dsa_port *dp;
+	struct mv98dx_port *p;
 	int port, i;
 
 	/* own device number, used in the DSA tags */
@@ -953,21 +885,20 @@ static int mv98dx_setup(struct dsa_switch *ds)
 	mv98dx_write(priv, MV98DX_STG_ENTRY(0), 0);
 	mv98dx_write(priv, MV98DX_STG_ENTRY(0) + 4, 0);
 
-	/* all user ports start standalone */
-	dsa_switch_for_each_user_port(dp, ds)
-		if (dp->index < MV98DX_FRONT_PORTS) {
-			mv98dx_port_learning(priv, dp->index, false);
-			mv98dx_port_apply_mode(priv, dp->index);
-		}
+	/* all ports start standalone */
+	mv98dx_for_each_port(priv, p, i) {
+		p->stp_state = BR_STATE_FORWARDING;
+		mv98dx_port_learning(priv, i, false);
+		mv98dx_port_apply_mode(priv, i);
+	}
 	mv98dx_vid_sync(priv, priv->standalone_vid);
 	mv98dx_vid_sync(priv, MV98DX_VID_UNAWARE);
 
 	return 0;
 }
 
-static void mv98dx_teardown(struct dsa_switch *ds)
+void mv98dx_hw_teardown(struct mv98dx_priv *priv)
 {
-	struct mv98dx_priv *priv = ds->priv;
 	struct mv98dx_fdb_ref *r, *tmp;
 
 	list_for_each_entry_safe(r, tmp, &priv->fdb_refs, list) {
@@ -976,8 +907,8 @@ static void mv98dx_teardown(struct dsa_switch *ds)
 	}
 	mv98dx_tcam_cleanup(priv);
 	mv98dx_debugfs_exit(priv);
-	mv98dx_led_stop(ds->priv);
-	mv98dx_fdb_stop(ds->priv);
+	mv98dx_led_stop(priv);
+	mv98dx_fdb_stop(priv);
 }
 
 static void mv98dx_port_vlan_mirror(struct mv98dx_priv *priv, int port, bool en)
@@ -987,13 +918,10 @@ static void mv98dx_port_vlan_mirror(struct mv98dx_priv *priv, int port, bool en)
 }
 
 /* the hardware has one analyzer here: all sessions must share the target */
-static int mv98dx_port_mirror_add(struct dsa_switch *ds, int port,
-				  struct dsa_mall_mirror_tc_entry *mirror,
-				bool ingress, struct netlink_ext_ack *extack)
+int mv98dx_port_mirror_add(struct mv98dx_priv *priv, int port, int to,
+			   bool ingress, struct netlink_ext_ack *extack)
 {
-	struct mv98dx_priv *priv = ds->priv;
 	unsigned long *mask = ingress ? &priv->mirr_in : &priv->mirr_out;
-	int to = mirror->to_local_port;
 
 	if (priv->mirr_to >= 0 && priv->mirr_to != to) {
 		NL_SET_ERR_MSG_MOD(extack,
@@ -1029,12 +957,9 @@ static int mv98dx_port_mirror_add(struct dsa_switch *ds, int port,
 	return 0;
 }
 
-static void mv98dx_port_mirror_del(struct dsa_switch *ds, int port,
-				   struct dsa_mall_mirror_tc_entry *mirror)
+void mv98dx_port_mirror_del(struct mv98dx_priv *priv, int port, bool ingress)
 {
-	struct mv98dx_priv *priv = ds->priv;
-
-	if (mirror->ingress) {
+	if (ingress) {
 		if (!test_and_clear_bit(port, &priv->mirr_in))
 			return;
 		mv98dx_port_vlan_mirror(priv, port, false);
@@ -1101,8 +1026,8 @@ static void mv98dx_port_tb_set(struct mv98dx_priv *priv, int port,
 	mv98dx_write(priv, addr, 0);
 }
 
-static int mv98dx_setup_tbf(struct mv98dx_priv *priv, int port,
-			    struct tc_tbf_qopt_offload *qopt)
+int mv98dx_setup_tbf(struct mv98dx_priv *priv, int port,
+		     struct tc_tbf_qopt_offload *qopt)
 {
 	const struct psched_ratecfg *rate = &qopt->replace_params.rate;
 
@@ -1132,19 +1057,6 @@ static int mv98dx_setup_tbf(struct mv98dx_priv *priv, int port,
 	}
 }
 
-static int mv98dx_port_setup_tc(struct dsa_switch *ds, int port,
-				enum tc_setup_type type, void *type_data)
-{
-	if (port >= MV98DX_FRONT_PORTS)
-		return -EOPNOTSUPP;
-
-	switch (type) {
-	case TC_SETUP_QDISC_TBF:
-		return mv98dx_setup_tbf(ds->priv, port, type_data);
-	default:
-		return -EOPNOTSUPP;
-	}
-}
 
 /* limit register value for the policer rate at the current speed class */
 static void mv98dx_police_limit_write(struct mv98dx_priv *priv, int port)
@@ -1185,14 +1097,10 @@ void mv98dx_port_speed_set(struct mv98dx_priv *priv, int port, int speed)
 }
 
 /* tc matchall police on ingress: the bridge rate limiter for all frame kinds */
-static int mv98dx_port_policer_add(struct dsa_switch *ds, int port,
-				   const struct flow_action_police *policer,
-				 struct netlink_ext_ack *extack)
+int mv98dx_port_policer_add(struct mv98dx_priv *priv, int port,
+			    const struct flow_action_police *policer,
+			    struct netlink_ext_ack *extack)
 {
-	struct mv98dx_priv *priv = ds->priv;
-
-	if (port >= MV98DX_FRONT_PORTS)
-		return -EOPNOTSUPP;
 	if (!policer->rate_bytes_ps || policer->rate_pkt_ps ||
 	    policer->exceed.act_id != FLOW_ACTION_DROP ||
 	    policer->notexceed.act_id != FLOW_ACTION_ACCEPT) {
@@ -1209,13 +1117,8 @@ static int mv98dx_port_policer_add(struct dsa_switch *ds, int port,
 	return 0;
 }
 
-static void mv98dx_port_policer_del(struct dsa_switch *ds, int port)
+void mv98dx_port_policer_del(struct mv98dx_priv *priv, int port)
 {
-	struct mv98dx_priv *priv = ds->priv;
-
-	if (port >= MV98DX_FRONT_PORTS)
-		return;
-
 	mutex_lock(&priv->police_lock);
 	mv98dx_rmw(priv, MV98DX_PORT_BRG_CFG(port), PORT_BRG_LIMIT_ALL, 0);
 	priv->police_rate[port] = 0;
@@ -1243,18 +1146,28 @@ static void mv98dx_port_set_trunk(struct mv98dx_priv *priv, int port, int trunk)
  * driver for layer3+4). Verified: UDP flows from even source ports now
  * alternate between the links, unicast and broadcast.
  */
-static void mv98dx_lag_sync(struct mv98dx_priv *priv, const struct dsa_lag *lag)
+int mv98dx_lag_id(struct mv98dx_priv *priv, struct net_device *lag)
 {
-	int t = lag->id, n = 0, rep, i, act[MV98DX_LAG_MEMBERS];
-	struct dsa_port *dp;
+	int t;
+
+	for (t = 1; t <= MV98DX_MAX_LAGS; t++)
+		if (priv->lags[t] == lag)
+			return t;
+	return 0;
+}
+
+static void mv98dx_lag_sync(struct mv98dx_priv *priv, int t)
+{
+	int n = 0, rep, i, act[MV98DX_LAG_MEMBERS];
+	struct mv98dx_port *p;
 	u32 members = 0;
 
-	dsa_lag_foreach_port(dp, priv->ds->dst, lag) {
-		if (dp->ds != priv->ds)
+	mv98dx_for_each_port(priv, p, i) {
+		if (!t || p->lag != priv->lags[t])
 			continue;
-		members |= BIT(dp->index);
-		if (dp->lag_tx_enabled && n < MV98DX_LAG_MEMBERS)
-			act[n++] = dp->index;
+		members |= BIT(i);
+		if (p->lag_tx_enabled && n < MV98DX_LAG_MEMBERS)
+			act[n++] = i;
 	}
 	rep = 2 * n <= MV98DX_LAG_MEMBERS ? 2 : 1;
 
@@ -1295,36 +1208,37 @@ static void mv98dx_lag_init(struct mv98dx_priv *priv)
 		mv98dx_port_set_trunk(priv, i, 0);
 }
 
-static int mv98dx_port_lag_change(struct dsa_switch *ds, int port)
+/* the bond changed which members send (CHANGELOWERSTATE) */
+void mv98dx_lag_change(struct mv98dx_port *p)
 {
-	struct dsa_port *dp = dsa_to_port(ds, port);
-
-	if (dp->lag) {
-		mv98dx_lag_sync(ds->priv, dp->lag);
-		mv98dx_port_stp_state_set(ds, port, dp->stp_state);
+	if (p->lag) {
+		mv98dx_lag_sync(p->priv, mv98dx_lag_id(p->priv, p->lag));
+		mv98dx_port_stp_state_set(p, p->stp_state);
 	}
-	return 0;
 }
 
-static int mv98dx_port_lag_join(struct dsa_switch *ds, int port,
-				struct dsa_lag lag,
-			      struct netdev_lag_upper_info *info,
-			      struct netlink_ext_ack *extack)
+/*
+ * A port joins a bond. The bond gets the first free trunk number with its
+ * first member; returns -EOPNOTSUPP if it cannot be offloaded (the port then
+ * stays a software member).
+ */
+int mv98dx_lag_join(struct mv98dx_port *p, struct net_device *lag,
+		    struct netdev_lag_upper_info *info,
+		    struct netlink_ext_ack *extack)
 {
-	struct mv98dx_priv *priv = ds->priv;
-	struct dsa_port *dp;
-	int n = 0;
+	struct mv98dx_priv *priv = p->priv;
+	struct mv98dx_port *o;
+	int t, n = 1, i;
 	u32 hash;
 
-	if (!lag.id || lag.id > MV98DX_MAX_LAGS)
-		return -EOPNOTSUPP;
 	if (info->tx_type != NETDEV_LAG_TX_TYPE_HASH) {
 		NL_SET_ERR_MSG_MOD(extack,
 				   "Can only offload LAG using hash TX type");
 		return -EOPNOTSUPP;
 	}
-	dsa_lag_foreach_port(dp, ds->dst, &lag)
-		n++;
+	mv98dx_for_each_port(priv, o, i)
+		if (o->lag == lag)
+			n++;
 	if (n > MV98DX_LAG_MEMBERS) {
 		NL_SET_ERR_MSG_MOD(extack, "Too many LAG members");
 		return -EOPNOTSUPP;
@@ -1351,31 +1265,49 @@ static int mv98dx_port_lag_join(struct dsa_switch *ds, int port,
 				   "All LAGs must use the same hash policy");
 		return -EOPNOTSUPP;
 	}
+	t = mv98dx_lag_id(priv, lag);
+	if (!t) {
+		t = mv98dx_lag_id(priv, NULL);
+		if (!t) {
+			NL_SET_ERR_MSG_MOD(extack, "No free LAG");
+			return -EOPNOTSUPP;
+		}
+		priv->lags[t] = lag;
+	}
 	priv->lag_hash = hash;
 	priv->lag_members++;
 	mv98dx_rmw(priv, MV98DX_TRUNK_HASH, TRUNK_HASH_ALL, hash);
 
-	mv98dx_lag_sync(priv, &lag);
-	mv98dx_port_set_trunk(priv, port, lag.id);
-	mv98dx_port_stp_state_set(ds, port, dsa_to_port(ds, port)->stp_state);
+	p->lag = lag;
+	p->lag_tx_enabled = false;
+	mv98dx_lag_sync(priv, t);
+	mv98dx_port_set_trunk(priv, p->index, t);
+	mv98dx_port_stp_state_set(p, p->stp_state);
 	return 0;
 }
 
-static int mv98dx_port_lag_leave(struct dsa_switch *ds, int port,
-				 struct dsa_lag lag)
+void mv98dx_lag_leave(struct mv98dx_port *p)
 {
-	struct mv98dx_priv *priv = ds->priv;
-	int i;
+	struct mv98dx_priv *priv = p->priv;
+	int t = mv98dx_lag_id(priv, p->lag), port = p->index, i;
+	struct mv98dx_port *o;
+	bool used = false;
 
 	if (priv->lag_members)
 		priv->lag_members--;
+	p->lag = NULL;
+	p->lag_tx_enabled = false;
 	mv98dx_port_set_trunk(priv, port, 0);
 	for (i = 0; i < 16; i++)
 		mv98dx_rmw(priv, MV98DX_TRUNK_DESIGNATED(i), 0, BIT(port));
-	mv98dx_lag_sync(priv, &lag);	/* the port is no longer in the list */
-	mv98dx_port_stp_state_set(ds, port, dsa_to_port(ds, port)->stp_state);
+	mv98dx_lag_sync(priv, t);	/* the port is no longer in the list */
+	mv98dx_for_each_port(priv, o, i)
+		if (t && o->lag == priv->lags[t])
+			used = true;
+	if (t && !used)
+		priv->lags[t] = NULL;
+	mv98dx_port_stp_state_set(p, p->stp_state);
 	mv98dx_fdb_flush(priv);		/* entries point to the trunk */
-	return 0;
 }
 
 /*
@@ -1385,19 +1317,14 @@ static int mv98dx_port_lag_leave(struct dsa_switch *ds, int port,
  */
 static void mv98dx_src_masks_sync(struct mv98dx_priv *priv)
 {
-	struct dsa_port *dp, *other;
+	struct mv98dx_port *p, *other;
+	int port, o;
 
-	dsa_switch_for_each_user_port(dp, priv->ds) {
+	mv98dx_for_each_port(priv, p, port) {
 		u32 mask = MV98DX_SRC_ID_CPU_BIT;
-		int port = dp->index;
 
-		if (port >= MV98DX_FRONT_PORTS)
-			continue;
-		dsa_switch_for_each_user_port(other, priv->ds) {
-			int o = other->index;
-
-			if (o == port || o >= MV98DX_FRONT_PORTS ||
-			    !dp->bridge || !dsa_port_bridge_same(dp, other))
+		mv98dx_for_each_port(priv, other, o) {
+			if (o == port || !p->bridge || p->bridge != other->bridge)
 				continue;
 			if (test_bit(port, &priv->isolated) &&
 			    test_bit(o, &priv->isolated))
@@ -1411,71 +1338,18 @@ static void mv98dx_src_masks_sync(struct mv98dx_priv *priv)
 	}
 }
 
-static int mv98dx_port_pre_bridge_flags(struct dsa_switch *ds, int port,
-					struct switchdev_brport_flags flags,
-				      struct netlink_ext_ack *extack)
-{
-	return flags.mask & ~BR_ISOLATED ? -EINVAL : 0;
-}
 
-static int mv98dx_port_bridge_flags(struct dsa_switch *ds, int port,
-				    struct switchdev_brport_flags flags,
-				  struct netlink_ext_ack *extack)
+int mv98dx_port_bridge_flags(struct mv98dx_port *p, unsigned long mask,
+			     unsigned long val)
 {
-	struct mv98dx_priv *priv = ds->priv;
+	struct mv98dx_priv *priv = p->priv;
 
-	if (flags.mask & BR_ISOLATED) {
-		if (flags.val & BR_ISOLATED)
-			set_bit(port, &priv->isolated);
-		else
-			clear_bit(port, &priv->isolated);
+	if (mask & BR_ISOLATED) {
+		assign_bit(p->index, &priv->isolated, val & BR_ISOLATED);
 		mv98dx_src_masks_sync(priv);
 	}
 	return 0;
 }
-
-static const struct dsa_switch_ops mv98dx_switch_ops = {
-	.get_tag_protocol	= mv98dx_get_tag_protocol,
-	.setup			= mv98dx_setup,
-	.teardown		= mv98dx_teardown,
-	.phylink_get_caps	= mv98dx_phylink_get_caps,
-	.port_enable		= mv98dx_port_enable,
-	.port_disable		= mv98dx_port_disable,
-	.port_bridge_join	= mv98dx_port_bridge_join,
-	.port_bridge_leave	= mv98dx_port_bridge_leave,
-	.port_pre_bridge_flags	= mv98dx_port_pre_bridge_flags,
-	.port_bridge_flags	= mv98dx_port_bridge_flags,
-	.port_stp_state_set	= mv98dx_port_stp_state_set,
-	.port_fast_age		= mv98dx_port_fast_age,
-	.set_ageing_time	= mv98dx_set_ageing_time,
-	.port_change_mtu	= mv98dx_port_change_mtu,
-	.port_max_mtu		= mv98dx_port_max_mtu,
-	.port_vlan_filtering	= mv98dx_port_vlan_filtering,
-	.port_vlan_protocol	= mv98dx_port_vlan_protocol,
-	.port_vlan_add		= mv98dx_port_vlan_add,
-	.port_vlan_del		= mv98dx_port_vlan_del,
-	.port_fdb_add		= mv98dx_port_fdb_add,
-	.port_fdb_del		= mv98dx_port_fdb_del,
-	.port_fdb_dump		= mv98dx_port_fdb_dump,
-	.port_mdb_add		= mv98dx_port_mdb_add,
-	.port_mdb_del		= mv98dx_port_mdb_del,
-	.port_lag_change	= mv98dx_port_lag_change,
-	.port_lag_join		= mv98dx_port_lag_join,
-	.port_lag_leave		= mv98dx_port_lag_leave,
-	.port_mirror_add	= mv98dx_port_mirror_add,
-	.port_mirror_del	= mv98dx_port_mirror_del,
-	.port_setup_tc		= mv98dx_port_setup_tc,
-	.port_policer_add	= mv98dx_port_policer_add,
-	.port_policer_del	= mv98dx_port_policer_del,
-	.cls_flower_add		= mv98dx_cls_flower_add,
-	.cls_flower_del		= mv98dx_cls_flower_del,
-	.cls_flower_stats	= mv98dx_cls_flower_stats,
-	.get_stats64		= mv98dx_get_stats64,
-	.get_strings		= mv98dx_get_strings,
-	.get_ethtool_stats	= mv98dx_get_ethtool_stats,
-	.get_sset_count		= mv98dx_get_sset_count,
-	.get_pause_stats	= mv98dx_get_pause_stats,
-};
 
 /*
  * Board specific SERDES receiver tuning, until RX training replaces it.
@@ -1583,7 +1457,6 @@ static int mv98dx_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct mv98dx_priv *priv;
 	struct resource *res;
-	struct dsa_switch *ds;
 	u32 vendor, devid;
 	int ret;
 
@@ -1615,13 +1488,12 @@ static int mv98dx_probe(struct platform_device *pdev)
 	mv98dx_sfp_pcs_setup(priv);
 	mv98dx_fdb_init(priv);
 
-	/* shared with the conduit driver: no exclusive request */
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!res || resource_size(res) < 2 * MV98DX_REGION1)
 		return dev_err_probe(dev, -EINVAL, "switch window too small\n");
-	priv->regs = devm_ioremap(dev, res->start, resource_size(res));
-	if (!priv->regs)
-		return -ENOMEM;
+	priv->regs = devm_ioremap_resource(dev, res);
+	if (IS_ERR(priv->regs))
+		return PTR_ERR(priv->regs);
 
 	vendor = mv98dx_read(priv, MG_VENDOR_ID);
 	devid = mv98dx_read(priv, MG_DEVICE_ID);
@@ -1641,39 +1513,71 @@ static int mv98dx_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ds = devm_kzalloc(dev, sizeof(*ds), GFP_KERNEL);
-	if (!ds)
-		return -ENOMEM;
-	ds->dev = dev;
-	ds->num_ports = MV98DX_NUM_PORTS;
-	ds->num_lag_ids = MV98DX_MAX_LAGS;
-	ds->ageing_time_min = MV98DX_AGEING_MIN_MS;
-	ds->ageing_time_max = MV98DX_AGEING_MAX_MS;
-	ds->fdb_isolation = true;
-	ds->ops = &mv98dx_switch_ops;
-	ds->phylink_mac_ops = &mv98dx_phylink_mac_ops;
-	ds->priv = priv;
-	priv->ds = ds;
+	/* the port objects first: the hardware setup walks them */
+	ret = mv98dx_ports_create(priv);
+	if (ret)
+		return ret;
+
+	ret = mv98dx_hw_setup(priv);
+	if (ret)
+		goto err_ports;
+
+	ret = mv98dx_sdma_init(priv, pdev);
+	if (ret)
+		goto err_hw;
+
 	platform_set_drvdata(pdev, priv);
 
-	return dsa_register_switch(ds);
+	ret = mv98dx_switchdev_init(priv);
+	if (ret)
+		goto err_sdma;
+
+	ret = mv98dx_ports_register(priv);
+	if (ret)
+		goto err_switchdev;
+
+	return 0;
+
+err_switchdev:
+	mv98dx_switchdev_exit(priv);
+err_sdma:
+	mv98dx_sdma_exit(priv);
+err_hw:
+	mv98dx_hw_teardown(priv);
+err_ports:
+	mv98dx_ports_destroy(priv);
+	return ret;
 }
 
 static void mv98dx_remove(struct platform_device *pdev)
 {
 	struct mv98dx_priv *priv = platform_get_drvdata(pdev);
 
-	if (priv)
-		dsa_unregister_switch(priv->ds);
+	if (!priv)
+		return;
+	mv98dx_switchdev_exit(priv);
+	mv98dx_ports_destroy(priv);
+	mv98dx_sdma_exit(priv);
+	mv98dx_hw_teardown(priv);
+	platform_set_drvdata(pdev, NULL);
 }
 
+/*
+ * Stop the DMA before a reboot, so that the next boot finds it idle: closing
+ * the ports stops the rings with the last one.
+ */
 static void mv98dx_shutdown(struct platform_device *pdev)
 {
 	struct mv98dx_priv *priv = platform_get_drvdata(pdev);
+	int i;
 
-	if (priv)
-		dsa_switch_shutdown(priv->ds);
-	platform_set_drvdata(pdev, NULL);
+	if (!priv)
+		return;
+	rtnl_lock();
+	for (i = 0; i < MV98DX_FRONT_PORTS; i++)
+		if (priv->ports[i])
+			dev_close(priv->ports[i]->ndev);
+	rtnl_unlock();
 }
 
 static const struct mv98dx_chip_info mv98dx3236_info = {
@@ -1700,5 +1604,5 @@ static struct platform_driver mv98dx_driver = {
 };
 module_platform_driver(mv98dx_driver);
 
-MODULE_DESCRIPTION("Marvell Prestera 98DX3236 DSA switch driver");
+MODULE_DESCRIPTION("Marvell Prestera 98DX3236 switch driver");
 MODULE_LICENSE("GPL");

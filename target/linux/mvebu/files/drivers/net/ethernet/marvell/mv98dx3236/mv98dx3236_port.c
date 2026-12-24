@@ -191,16 +191,8 @@ void mv98dx_led_stop(struct mv98dx_priv *priv)
 	cancel_delayed_work_sync(&priv->led_work);
 }
 
-void mv98dx_phylink_get_caps(struct dsa_switch *ds, int port,
-			     struct phylink_config *config)
+void mv98dx_phylink_get_caps(int port, struct phylink_config *config)
 {
-	if (port == MV98DX_CPU_PORT) {
-		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
-			  config->supported_interfaces);
-		config->mac_capabilities = MAC_1000FD;
-		return;
-	}
-
 	if (port < 24) {
 		/* octal QSGMII PHYs (CRS326), SGMII PHY on port 0 (CRS305) */
 		__set_bit(PHY_INTERFACE_MODE_QSGMII,
@@ -223,28 +215,29 @@ void mv98dx_phylink_get_caps(struct dsa_switch *ds, int port,
 static struct phylink_pcs *mv98dx_mac_select_pcs(struct phylink_config *config,
 						 phy_interface_t interface)
 {
-	struct dsa_port *dp = dsa_phylink_to_port(config);
-	struct mv98dx_priv *priv = dp->ds->priv;
+	struct mv98dx_port *p = container_of(config, struct mv98dx_port,
+					     pl_config);
 
-	if (dp->index < 24 || dp->index >= MV98DX_FRONT_PORTS)
+	if (p->index < 24)
 		return NULL;
 
-	return &priv->sfp_pcs[dp->index - 24].pcs;
+	return &p->priv->sfp_pcs[p->index - 24].pcs;
 }
 
 static void mv98dx_mac_config(struct phylink_config *config, unsigned int mode,
 			      const struct phylink_link_state *state)
 {
-	struct dsa_port *dp = dsa_phylink_to_port(config);
-	struct mv98dx_priv *priv = dp->ds->priv;
+	struct mv98dx_port *p = container_of(config, struct mv98dx_port,
+					     pl_config);
+	struct mv98dx_priv *priv = p->priv;
 	int mac;
 
-	if (dp->index == MV98DX_CPU_PORT || dp->index >= 24)
+	if (p->index >= 24)
 		return;
-	mac = mv98dx_port_to_mac(priv, dp->index);
+	mac = mv98dx_port_to_mac(priv, p->index);
 
 	/* (Q)SGMII: PCS on, in-band status from the PHY, MAC out of reset */
-	mv98dx_gmac_rmw(priv, dp->index, GMAC_CTRL2, GMAC_CTRL2_PORT_RESET,
+	mv98dx_gmac_rmw(priv, p->index, GMAC_CTRL2, GMAC_CTRL2_PORT_RESET,
 			GMAC_CTRL2_PCS_EN | GMAC_CTRL2_INBAND_AN);
 	mv98dx_write(priv, GMAC_BASE(mac) + GMAC_AN_CTRL,
 		     GMAC_AN_CTRL_QSGMII | GMAC_AN_FORCE_DOWN);
@@ -253,21 +246,20 @@ static void mv98dx_mac_config(struct phylink_config *config, unsigned int mode,
 static void mv98dx_mac_link_down(struct phylink_config *config,
 				 unsigned int mode, phy_interface_t interface)
 {
-	struct dsa_port *dp = dsa_phylink_to_port(config);
-	struct mv98dx_priv *priv = dp->ds->priv;
+	struct mv98dx_port *p = container_of(config, struct mv98dx_port,
+					     pl_config);
+	struct mv98dx_priv *priv = p->priv;
 
 	/* collect the counters accumulated since the last poll */
-	mv98dx_stats_poll(priv, dp->index);
+	mv98dx_stats_poll(priv, p->index);
 
-	if (dp->index == MV98DX_CPU_PORT)
-		return;
-	if (dp->index >= 24) {
-		mv98dx_port_led(priv, dp->index, false);
+	if (p->index >= 24) {
+		mv98dx_port_led(priv, p->index, false);
 		return;
 	}
 
-	mv98dx_gmac_rmw(priv, dp->index, GMAC_AN_CTRL, 0, GMAC_AN_FORCE_DOWN);
-	mv98dx_port_led(priv, dp->index, false);
+	mv98dx_gmac_rmw(priv, p->index, GMAC_AN_CTRL, 0, GMAC_AN_FORCE_DOWN);
+	mv98dx_port_led(priv, p->index, false);
 }
 
 /* flow control as resolved by phylink (autoneg or ethtool -A) */
@@ -293,22 +285,21 @@ static void mv98dx_mac_link_up(struct phylink_config *config,
 			     phy_interface_t interface, int speed, int duplex,
 			     bool tx_pause, bool rx_pause)
 {
-	struct dsa_port *dp = dsa_phylink_to_port(config);
-	struct mv98dx_priv *priv = dp->ds->priv;
+	struct mv98dx_port *p = container_of(config, struct mv98dx_port,
+					     pl_config);
+	struct mv98dx_priv *priv = p->priv;
 
-	if (dp->index == MV98DX_CPU_PORT)
-		return;
-	mv98dx_port_set_pause(priv, dp->index, interface, tx_pause, rx_pause);
-	mv98dx_port_speed_set(priv, dp->index, speed);
-	if (dp->index >= 24) {
-		mv98dx_port_led_10g(priv, dp->index, speed == SPEED_10000);
-		mv98dx_port_led(priv, dp->index, true);
+	mv98dx_port_set_pause(priv, p->index, interface, tx_pause, rx_pause);
+	mv98dx_port_speed_set(priv, p->index, speed);
+	if (p->index >= 24) {
+		mv98dx_port_led_10g(priv, p->index, speed == SPEED_10000);
+		mv98dx_port_led(priv, p->index, true);
 		return;
 	}
 
 	/* speed/duplex follow the QSGMII in-band status */
-	mv98dx_gmac_rmw(priv, dp->index, GMAC_AN_CTRL, GMAC_AN_FORCE_DOWN, 0);
-	mv98dx_port_led(priv, dp->index, true);
+	mv98dx_gmac_rmw(priv, p->index, GMAC_AN_CTRL, GMAC_AN_FORCE_DOWN, 0);
+	mv98dx_port_led(priv, p->index, true);
 }
 
 const struct phylink_mac_ops mv98dx_phylink_mac_ops = {
@@ -331,14 +322,8 @@ void mv98dx_port_apply_mtu(struct mv98dx_priv *priv, int port)
 			   FIELD_PREP(XLG_MAC_CTRL1_MAX_RX, half));
 }
 
-int mv98dx_port_change_mtu(struct dsa_switch *ds, int port, int new_mtu)
+int mv98dx_port_change_mtu(struct mv98dx_priv *priv, int port, int new_mtu)
 {
-	struct mv98dx_priv *priv = ds->priv;
-
-	/* the CPU port (SDMA) is limited by the MRU profiles only */
-	if (port >= MV98DX_FRONT_PORTS)
-		return 0;
-
 	priv->mtu[port] = new_mtu;
 	/* an SFP MAC that is not initialised gets it from the SFP init */
 	if (port < 24 || test_bit(port, &priv->sfp_up))
@@ -346,31 +331,17 @@ int mv98dx_port_change_mtu(struct dsa_switch *ds, int port, int new_mtu)
 	return 0;
 }
 
-int mv98dx_port_max_mtu(struct dsa_switch *ds, int port)
+void mv98dx_port_enable(struct mv98dx_priv *priv, int port)
 {
-	return MV98DX_MAX_MTU;
-}
-
-int mv98dx_port_enable(struct dsa_switch *ds, int port, struct phy_device *phy)
-{
-	struct mv98dx_priv *priv = ds->priv;
-
-	if (port == MV98DX_CPU_PORT || port >= MV98DX_FRONT_PORTS)
-		return 0;
 	if (port >= 24 && !test_bit(port, &priv->sfp_up))
-		return 0;	/* enabled by the SFP init */
+		return;		/* enabled by the SFP init */
 
 	mv98dx_gmac_rmw(priv, port, GMAC_CTRL0, 0,
 			GMAC_CTRL0_PORT_EN | GMAC_CTRL0_MIB_EN);
-	return 0;
 }
 
-void mv98dx_port_disable(struct dsa_switch *ds, int port)
+void mv98dx_port_disable(struct mv98dx_priv *priv, int port)
 {
-	struct mv98dx_priv *priv = ds->priv;
-
-	if (port == MV98DX_CPU_PORT || port >= MV98DX_FRONT_PORTS)
-		return;
 
 	/* never touch the MAC of an SFP port that was not initialised */
 	if (port >= 24 && !test_bit(port, &priv->sfp_up))

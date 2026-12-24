@@ -129,14 +129,14 @@ static void mv98dx_stats_copy(struct mv98dx_priv *priv, int port, u64 *cnt)
 	spin_unlock_irqrestore(&priv->stats_lock, flags);
 }
 
-void mv98dx_get_stats64(struct dsa_switch *ds, int port,
+void mv98dx_get_stats64(struct mv98dx_priv *priv, int port,
 			struct rtnl_link_stats64 *s)
 {
 	u64 c[MV98DX_NUM_MIBS];
 
 	if (port >= MV98DX_FRONT_PORTS)
 		return;
-	mv98dx_stats_copy(ds->priv, port, c);
+	mv98dx_stats_copy(priv, port, c);
 
 	s->rx_packets = c[MIB_RX_UC] + c[MIB_RX_MC] + c[MIB_RX_BC];
 	s->tx_packets = c[MIB_TX_UC] + c[MIB_TX_MC] + c[MIB_TX_BC];
@@ -155,39 +155,38 @@ void mv98dx_get_stats64(struct dsa_switch *ds, int port,
 	s->tx_errors = c[MIB_TX_CRC] + c[MIB_LATE_COLLISIONS];
 }
 
-void mv98dx_get_strings(struct dsa_switch *ds, int port, u32 stringset,
-			u8 *data)
+void mv98dx_get_strings(u32 stringset, u8 *data)
 {
 	int i;
 
-	if (stringset != ETH_SS_STATS || port >= MV98DX_FRONT_PORTS)
+	if (stringset != ETH_SS_STATS)
 		return;
 	for (i = 0; i < MV98DX_NUM_MIBS; i++)
 		ethtool_puts(&data, mv98dx_mibs[i].name);
 }
 
-void mv98dx_get_ethtool_stats(struct dsa_switch *ds, int port, u64 *data)
+void mv98dx_get_ethtool_stats(struct mv98dx_priv *priv, int port, u64 *data)
 {
 	if (port >= MV98DX_FRONT_PORTS)
 		return;
-	mv98dx_stats_copy(ds->priv, port, data);
+	mv98dx_stats_copy(priv, port, data);
 }
 
-int mv98dx_get_sset_count(struct dsa_switch *ds, int port, int sset)
+int mv98dx_get_sset_count(int sset)
 {
-	if (sset != ETH_SS_STATS || port >= MV98DX_FRONT_PORTS)
+	if (sset != ETH_SS_STATS)
 		return 0;
 	return MV98DX_NUM_MIBS;
 }
 
-void mv98dx_get_pause_stats(struct dsa_switch *ds, int port,
+void mv98dx_get_pause_stats(struct mv98dx_priv *priv, int port,
 			    struct ethtool_pause_stats *pause_stats)
 {
 	u64 c[MV98DX_NUM_MIBS];
 
 	if (port >= MV98DX_FRONT_PORTS)
 		return;
-	mv98dx_stats_copy(ds->priv, port, c);
+	mv98dx_stats_copy(priv, port, c);
 	pause_stats->tx_pause_frames = c[MIB_TX_PAUSE];
 	pause_stats->rx_pause_frames = c[MIB_RX_PAUSE];
 }

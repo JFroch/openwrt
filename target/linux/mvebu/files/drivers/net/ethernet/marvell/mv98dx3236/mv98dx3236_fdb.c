@@ -159,7 +159,7 @@ int mv98dx_fdb_write_mc(struct mv98dx_priv *priv, const unsigned char *addr,
  * reported for the port that passes that trunk number (0: none).
  */
 int mv98dx_fdb_dump(struct mv98dx_priv *priv, int port, unsigned int trunk,
-		    dsa_fdb_dump_cb_t *cb, void *data)
+		    mv98dx_fdb_dump_cb_t *cb, void *data)
 {
 	unsigned char addr[ETH_ALEN];
 	u32 w0, w1, w2, w3;

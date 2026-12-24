@@ -203,22 +203,14 @@
 };
 
 /*
- * The switch core is behind a 64 MiB MBUS window. Its MG unit (first MiB)
- * holds the SDMA used by the CPU port; everything else is reached through
- * the address completion register by the DSA driver (the packet processor
- * node pp0 of armada-xp-98dx3236.dtsi). The boards add the MDIO buses and
- * front ports.
+ * The switch core is behind a 64 MiB MBUS window: its MG unit (first MiB)
+ * holds the SDMA the CPU sends and receives frames with, everything else is
+ * reached through the address completion register (packet processor node
+ * pp0 of armada-xp-98dx3236.dtsi). The boards add the MDIO buses and front
+ * ports.
  */
 &switch {
 	ranges = <0 MBUS_ID(0x03, 0x00) 0 0x4000000>;
-
-	cpu_eth: ethernet@0 {
-		compatible = "marvell,98dx3236-cpu-eth";
-		reg = <0 0x100000>;
-		interrupts = <33>;	/* MG global interrupt (SDMA) */
-		nvmem-cells = <&macaddr_hard 0>;
-		nvmem-cell-names = "mac-address";
-	};
 };
 
 &dfx {
@@ -234,16 +226,5 @@
 	ethernet-ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
-
-		port@3f {
-			reg = <63>;
-			ethernet = <&cpu_eth>;
-			phy-mode = "internal";
-
-			fixed-link {
-				speed = <1000>;
-				full-duplex;
-			};
-		};
 	};
 };

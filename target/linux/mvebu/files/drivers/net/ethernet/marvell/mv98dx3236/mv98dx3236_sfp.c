@@ -25,6 +25,8 @@
 #include <linux/phylink.h>
 #include <linux/workqueue.h>
 
+#include <linux/of.h>
+
 #include "mv98dx3236.h"
 
 /*
@@ -592,7 +594,7 @@ int mv98dx_sfp_port_init(struct mv98dx_priv *priv, int port,
 	int idx = port - 24, mac = mv98dx_port_to_mac(priv, port), ret;
 	int lane = mv98dx_mac_to_lane(priv, mac);
 	bool tengig = interface == PHY_INTERFACE_MODE_10GBASER;
-	struct dsa_port *dp = dsa_to_port(priv->ds, port);
+	struct mv98dx_port *p = priv->ports[port];
 	unsigned int pol;
 	bool rx_inv;
 
@@ -600,7 +602,7 @@ int mv98dx_sfp_port_init(struct mv98dx_priv *priv, int port,
 		return 0;
 
 	/* board wiring: DT "rx-polarity" of the port (phy-common-props) */
-	ret = phy_get_manual_rx_polarity(of_fwnode_handle(dp->dn),
+	ret = phy_get_manual_rx_polarity(of_fwnode_handle(p->np),
 					 phy_modes(interface), &pol);
 	if (ret)
 		return ret;

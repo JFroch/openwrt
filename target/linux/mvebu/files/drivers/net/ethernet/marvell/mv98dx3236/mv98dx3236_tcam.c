@@ -557,19 +557,14 @@ static int mv98dx_tcam_find(struct mv98dx_priv *priv, unsigned long cookie)
 	return -ENOENT;
 }
 
-int mv98dx_cls_flower_add(struct dsa_switch *ds, int port,
-			  struct flow_cls_offload *cls, bool ingress)
+int mv98dx_cls_flower_add(struct mv98dx_priv *priv, int port,
+			  struct flow_cls_offload *cls)
 {
 	struct netlink_ext_ack *extack = cls->common.extack;
-	struct mv98dx_priv *priv = ds->priv;
 	struct mv98dx_flow *f;
 	unsigned int pos, i;
 	int err;
 
-	if (!ingress || port >= MV98DX_FRONT_PORTS) {
-		NL_SET_ERR_MSG_MOD(extack, "only ingress rules are offloaded");
-		return -EOPNOTSUPP;
-	}
 	/* no goto chains in hardware */
 	if (cls->common.chain_index) {
 		NL_SET_ERR_MSG_MOD(extack, "only chain 0 is offloaded");
@@ -641,10 +636,9 @@ out_free:
 	return err;
 }
 
-int mv98dx_cls_flower_del(struct dsa_switch *ds, int port,
-			  struct flow_cls_offload *cls, bool ingress)
+int mv98dx_cls_flower_del(struct mv98dx_priv *priv, int port,
+			  struct flow_cls_offload *cls)
 {
-	struct mv98dx_priv *priv = ds->priv;
 	struct mv98dx_flow *f;
 	unsigned int i;
 	int idx;
@@ -675,10 +669,9 @@ int mv98dx_cls_flower_del(struct dsa_switch *ds, int port,
 	return 0;
 }
 
-int mv98dx_cls_flower_stats(struct dsa_switch *ds, int port,
-			    struct flow_cls_offload *cls, bool ingress)
+int mv98dx_cls_flower_stats(struct mv98dx_priv *priv, int port,
+			    struct flow_cls_offload *cls)
 {
-	struct mv98dx_priv *priv = ds->priv;
 	struct mv98dx_flow *f;
 	int idx;
 
