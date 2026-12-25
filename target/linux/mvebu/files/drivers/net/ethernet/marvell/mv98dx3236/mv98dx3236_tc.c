@@ -11,6 +11,7 @@
  * Copyright (C) 2026 Jan Froch
  */
 
+#include <linux/if_ether.h>
 #include <linux/netdevice.h>
 #include <net/flow_offload.h>
 #include <net/pkt_cls.h>
@@ -36,18 +37,25 @@ static int mv98dx_matchall_add(struct mv98dx_port *p,
 		NL_SET_ERR_MSG_MOD(extack, "only chain 0 is offloaded");
 		return -EOPNOTSUPP;
 	}
+	/* the hardware mirrors or polices all frames, not one protocol */
+	if (cls->common.protocol != htons(ETH_P_ALL)) {
+		NL_SET_ERR_MSG_MOD(extack, "only protocol all is offloaded");
+		return -EOPNOTSUPP;
+	}
 	if (!flow_offload_has_one_action(&cls->rule->action)) {
 		NL_SET_ERR_MSG_MOD(extack, "only one action is offloaded");
 		return -EOPNOTSUPP;
 	}
+	if (!flow_action_basic_hw_stats_check(&cls->rule->action, extack))
+		return -EOPNOTSUPP;
 	act = &cls->rule->action.entries[0];
 
 	switch (act->id) {
 	case FLOW_ACTION_MIRRED:
 		to = act->dev ? mv98dx_port_of(act->dev) : NULL;
-		if (!to || to->priv != priv) {
+		if (!to || to->priv != priv || to == p) {
 			NL_SET_ERR_MSG_MOD(extack,
-					   "can only mirror to a port of the switch");
+					   "can only mirror to another port of the switch");
 			return -EOPNOTSUPP;
 		}
 		if (p->mirror_cookie) {

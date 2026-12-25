@@ -249,6 +249,7 @@ static void mv98dx_rx_deliver(struct mv98dx_priv *priv, struct sk_buff *skb,
 {
 	struct mv98dx_port *p;
 	unsigned int cmd, port;
+	bool upper = false;
 	u32 w0, w1;
 	u8 *hdr;
 
@@ -276,6 +277,14 @@ static void mv98dx_rx_deliver(struct mv98dx_priv *priv, struct sk_buff *skb,
 
 		if (w1 & TAG_W1_CFI)
 			tci |= VLAN_CFI_MASK;
+		/*
+		 * Frames of a VID with an 802.1Q upper go to that upper, not to
+		 * the bridge of the port. The upper may be the port of another,
+		 * software bridge, which must forward them: no mark.
+		 */
+		upper = mv98dx_port_tpid(p) == ETH_P_8021Q &&
+			READ_ONCE(priv->vlans[tci & VLAN_VID_MASK].uppers) &
+			BIT(p->index);
 		/* the last 4 tag bytes become the VLAN header */
 		put_unaligned_be16(mv98dx_port_tpid(p), hdr + 4);
 		put_unaligned_be16(tci, hdr + 6);
@@ -294,7 +303,7 @@ static void mv98dx_rx_deliver(struct mv98dx_priv *priv, struct sk_buff *skb,
 	 * addresses, non-IP multicast such as BPDUs/LLDP, standalone ports)
 	 * was only trapped and is left to the software bridge.
 	 */
-	if (p->bridge && mv98dx_hw_forwarded(cmd, w1))
+	if (p->bridge && mv98dx_hw_forwarded(cmd, w1) && !upper)
 		skb->offload_fwd_mark = 1;
 	napi_gro_receive(&priv->sdma.napi, skb);
 	return;

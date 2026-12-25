@@ -260,8 +260,14 @@
 struct mv98dx_vlan {
 	u32 members;
 	u32 untagged;
-	/* CPU member: bridge "self" VLAN, foreign port, 8021q upper */
-	bool host;
+	/*
+	 * Bridge ports whose bridge has the VLAN itself ("self"): one bit per
+	 * port, as every port gets (and on leaving drops) its own copy of the
+	 * bridge VLANs. Any bit set floods copies to the CPU.
+	 */
+	u32 host_ports;
+	/* ports with an 802.1Q upper (VLAN netdev) of this VID */
+	u32 uppers;
 };
 
 /*
@@ -775,14 +781,16 @@ int mv98dx_port_vlan_filtering(struct mv98dx_port *p, bool vlan_filtering);
 int mv98dx_port_vlan_protocol(struct mv98dx_port *p, u16 proto);
 int mv98dx_port_vlan_add(struct mv98dx_port *p, u16 vid, u16 flags);
 int mv98dx_port_vlan_del(struct mv98dx_port *p, u16 vid);
-void mv98dx_host_vlan_set(struct mv98dx_priv *priv, u16 vid, bool host);
+void mv98dx_host_vlan_set(struct mv98dx_priv *priv, int port, u16 vid,
+			  bool host);
+void mv98dx_port_vlan_upper(struct mv98dx_port *p, u16 vid, bool add);
 int mv98dx_port_fdb_add(struct mv98dx_priv *priv, int port,
 			const unsigned char *addr, u16 vid);
 int mv98dx_port_fdb_del(struct mv98dx_priv *priv, int port,
 			const unsigned char *addr, u16 vid);
-int mv98dx_port_mdb_add(struct mv98dx_priv *priv, int port,
+int mv98dx_port_mdb_add(struct mv98dx_priv *priv, int port, bool host,
 			const unsigned char *addr, u16 vid);
-int mv98dx_port_mdb_del(struct mv98dx_priv *priv, int port,
+int mv98dx_port_mdb_del(struct mv98dx_priv *priv, int port, bool host,
 			const unsigned char *addr, u16 vid);
 int mv98dx_port_bridge_flags(struct mv98dx_port *p, unsigned long mask,
 			     unsigned long val);

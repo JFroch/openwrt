@@ -243,9 +243,10 @@ static void mv98dx_vid_sync(struct mv98dx_priv *priv, u16 vid)
 			if (vid == priv->standalone_vid)
 				members |= bit;
 		} else if (mv98dx_port_aware(priv, p)) {
-			if (vid < VLAN_N_VID && (v->members & bit)) {
+			/* VLAN uppers egress tagged unless the bridge decides */
+			if (vid < VLAN_N_VID && ((v->members | v->uppers) & bit)) {
 				members |= bit;
-				if (!(v->untagged & bit))
+				if (!(v->members & bit) || !(v->untagged & bit))
 					tagged |= bit;
 			}
 		} else if (vid == MV98DX_VID_UNAWARE) {
@@ -263,7 +264,8 @@ static void mv98dx_vid_sync(struct mv98dx_priv *priv, u16 vid)
 	if (vid == priv->standalone_vid) {
 		cmd = VLAN_CMD_TRAP;
 		ipmc_cmd = VLAN_CMD_TRAP;
-	} else if (vid < VLAN_N_VID && !v->host && vid != MV98DX_VID_UNAWARE) {
+	} else if (vid < VLAN_N_VID && !v->host_ports && !v->uppers &&
+		   vid != MV98DX_VID_UNAWARE) {
 		cmd = VLAN_CMD_FORWARD;
 		ipmc_cmd = VLAN_CMD_MIRROR;
 	} else {
@@ -286,8 +288,8 @@ static void mv98dx_port_vids_sync(struct mv98dx_priv *priv, int port)
 	mv98dx_vid_sync(priv, priv->standalone_vid);
 	mv98dx_vid_sync(priv, MV98DX_VID_UNAWARE);
 	for (vid = 1; vid < MV98DX_VID_UNAWARE; vid++)
-		if ((priv->vlans[vid].members & BIT(port)) &&
-		    vid != priv->standalone_vid)
+		if (((priv->vlans[vid].members | priv->vlans[vid].uppers) &
+		     BIT(port)) && vid != priv->standalone_vid)
 			mv98dx_vid_sync(priv, vid);
 }
 
@@ -382,10 +384,11 @@ void mv98dx_port_bridge_leave(struct mv98dx_port *p)
 	for (vid = 1; vid < VLAN_N_VID; vid++) {
 		struct mv98dx_vlan *v = &priv->vlans[vid];
 
-		if (!(v->members & BIT(port)))
+		if (!((v->members | v->host_ports) & BIT(port)))
 			continue;
 		v->members &= ~BIT(port);
 		v->untagged &= ~BIT(port);
+		v->host_ports &= ~BIT(port);
 		mv98dx_vid_sync(priv, vid);
 	}
 
@@ -487,12 +490,36 @@ int mv98dx_port_vlan_filtering(struct mv98dx_port *p, bool vlan_filtering)
 	return 0;
 }
 
-/* VLAN of the bridge itself: flood copies for the CPU */
-void mv98dx_host_vlan_set(struct mv98dx_priv *priv, u16 vid, bool host)
+/* VLAN of the bridge itself, seen through @port: flood copies for the CPU */
+void mv98dx_host_vlan_set(struct mv98dx_priv *priv, int port, u16 vid,
+			  bool host)
 {
 	if (!vid || vid >= VLAN_N_VID - 1)
 		return;
-	priv->vlans[vid].host = host;
+	if (host)
+		priv->vlans[vid].host_ports |= BIT(port);
+	else
+		priv->vlans[vid].host_ports &= ~BIT(port);
+	mv98dx_vid_sync(priv, vid);
+}
+
+/*
+ * 802.1Q upper (VLAN netdev) of a port: while the port is in a VLAN aware
+ * bridge, the VID needs the port as tagged member and flood copies for the
+ * CPU, or the ingress filter drops its frames. Standalone and VLAN unaware
+ * ports trap or flood all VIDs to the CPU anyway.
+ */
+void mv98dx_port_vlan_upper(struct mv98dx_port *p, u16 vid, bool add)
+{
+	struct mv98dx_priv *priv = p->priv;
+
+	if (!vid || vid >= VLAN_N_VID - 1)
+		return;
+	if (add)
+		priv->vlans[vid].uppers |= BIT(p->index);
+	else
+		priv->vlans[vid].uppers &= ~BIT(p->index);
+	mv98dx_standalone_vid_update(priv);
 	mv98dx_vid_sync(priv, vid);
 }
 
@@ -658,6 +685,7 @@ struct mv98dx_mdb {
 	u16 vid;
 	u16 vidx;
 	u32 ports;		/* VIDX entry: bit 0 CPU, bit p + 1 port p */
+	u32 host_ports;		/* bridge ports that joined it for the host */
 };
 
 static u32 mv98dx_vidx_bit(int port)
@@ -665,10 +693,15 @@ static u32 mv98dx_vidx_bit(int port)
 	return port == MV98DX_CPU_PORT ? BIT(0) : BIT(port + 1);
 }
 
-/* @port: front port, or MV98DX_CPU_PORT for a host join */
-int mv98dx_port_mdb_add(struct mv98dx_priv *priv, int port,
+/*
+ * @port: front port; @host: a host join seen through that bridge port. Every
+ * bridge port gets (and on leaving drops) its own copy of the host joins, so
+ * the CPU stays a member while any port holds one.
+ */
+int mv98dx_port_mdb_add(struct mv98dx_priv *priv, int port, bool host,
 			const unsigned char *addr, u16 vid)
 {
+	u32 bit = mv98dx_vidx_bit(host ? MV98DX_CPU_PORT : port);
 	struct mv98dx_mdb *m;
 	u16 hw_vid;
 	int ret = 0;
@@ -696,7 +729,9 @@ int mv98dx_port_mdb_add(struct mv98dx_priv *priv, int port,
 	}
 	ether_addr_copy(m->addr, addr);
 	m->vid = hw_vid;
-	m->ports = mv98dx_vidx_bit(port);
+	m->ports = bit;
+	if (host)
+		m->host_ports = BIT(port);
 	mv98dx_write(priv, MV98DX_VIDX_ENTRY(m->vidx), m->ports);
 	ret = mv98dx_fdb_write_mc(priv, m->addr, m->vid, m->vidx, false);
 	if (ret) {
@@ -709,14 +744,16 @@ int mv98dx_port_mdb_add(struct mv98dx_priv *priv, int port,
 	goto out;
 
 found:
-	m->ports |= mv98dx_vidx_bit(port);
+	m->ports |= bit;
+	if (host)
+		m->host_ports |= BIT(port);
 	mv98dx_write(priv, MV98DX_VIDX_ENTRY(m->vidx), m->ports);
 out:
 	mutex_unlock(&priv->fdb_refs_lock);
 	return ret;
 }
 
-int mv98dx_port_mdb_del(struct mv98dx_priv *priv, int port,
+int mv98dx_port_mdb_del(struct mv98dx_priv *priv, int port, bool host,
 			const unsigned char *addr, u16 vid)
 {
 	struct mv98dx_mdb *m;
@@ -730,7 +767,14 @@ int mv98dx_port_mdb_del(struct mv98dx_priv *priv, int port,
 	list_for_each_entry(m, &priv->mdbs, list) {
 		if (m->vid != hw_vid || !ether_addr_equal(m->addr, addr))
 			continue;
-		m->ports &= ~mv98dx_vidx_bit(port);
+		if (host) {
+			m->host_ports &= ~BIT(port);
+			if (m->host_ports)
+				break;
+			m->ports &= ~mv98dx_vidx_bit(MV98DX_CPU_PORT);
+		} else {
+			m->ports &= ~mv98dx_vidx_bit(port);
+		}
 		if (m->ports) {
 			mv98dx_write(priv, MV98DX_VIDX_ENTRY(m->vidx),
 				     m->ports);
@@ -765,7 +809,8 @@ static u16 mv98dx_pick_standalone_vid(struct mv98dx_priv *priv)
 			aware = true;
 
 	for (vid = MV98DX_VID_UNAWARE - 1; vid > 0; vid--)
-		if (!aware || !priv->vlans[vid].members)
+		if (!aware ||
+		    !(priv->vlans[vid].members | priv->vlans[vid].uppers))
 			return vid;
 	return MV98DX_VID_UNAWARE - 1;	/* all 4093 VLANs in use */
 }

@@ -17,6 +17,7 @@
 #include <linux/of_net.h>
 #include <linux/phylink.h>
 #include <linux/rtnetlink.h>
+#include <net/netlink.h>
 
 #include "mv98dx3236.h"
 
@@ -139,6 +140,100 @@ static int mv98dx_port_phys_name(struct net_device *ndev, char *name,
 	return 0;
 }
 
+/* 802.1Q uppers; VID 0 (added for every device that comes up) needs nothing */
+static int mv98dx_port_vlan_rx_add_vid(struct net_device *ndev, __be16 proto,
+				       u16 vid)
+{
+	struct mv98dx_port *p = netdev_priv(ndev);
+
+	if (proto == htons(ETH_P_8021Q))
+		mv98dx_port_vlan_upper(p, vid, true);
+	return 0;
+}
+
+static int mv98dx_port_vlan_rx_kill_vid(struct net_device *ndev, __be16 proto,
+					u16 vid)
+{
+	struct mv98dx_port *p = netdev_priv(ndev);
+
+	if (proto == htons(ETH_P_8021Q))
+		mv98dx_port_vlan_upper(p, vid, false);
+	return 0;
+}
+
+/* hardware FDB entries of the port ("bridge fdb show ... self") */
+struct mv98dx_fdb_dump_ctx {
+	struct net_device *dev;
+	struct sk_buff *skb;
+	struct netlink_callback *cb;
+	int idx;
+};
+
+static int mv98dx_fdb_dump_one(const unsigned char *addr, u16 vid,
+			       bool is_static, void *data)
+{
+	struct mv98dx_fdb_dump_ctx *dump = data;
+	struct ndo_fdb_dump_context *ctx = (void *)dump->cb->ctx;
+	u32 portid = NETLINK_CB(dump->cb->skb).portid;
+	u32 seq = dump->cb->nlh->nlmsg_seq;
+	struct nlmsghdr *nlh;
+	struct ndmsg *ndm;
+
+	if (dump->idx < ctx->fdb_idx)
+		goto skip;
+
+	nlh = nlmsg_put(dump->skb, portid, seq, RTM_NEWNEIGH, sizeof(*ndm),
+			NLM_F_MULTI);
+	if (!nlh)
+		return -EMSGSIZE;
+
+	ndm = nlmsg_data(nlh);
+	memset(ndm, 0, sizeof(*ndm));
+	ndm->ndm_family = AF_BRIDGE;
+	ndm->ndm_flags = NTF_SELF;
+	ndm->ndm_ifindex = dump->dev->ifindex;
+	ndm->ndm_state = is_static ? NUD_NOARP : NUD_REACHABLE;
+
+	if (nla_put(dump->skb, NDA_LLADDR, ETH_ALEN, addr) ||
+	    (vid && nla_put_u16(dump->skb, NDA_VLAN, vid))) {
+		nlmsg_cancel(dump->skb, nlh);
+		return -EMSGSIZE;
+	}
+	nlmsg_end(dump->skb, nlh);
+skip:
+	dump->idx++;
+	return 0;
+}
+
+/* entries learned on a LAG are reported once, for its first member port */
+static int mv98dx_port_fdb_dump(struct sk_buff *skb, struct netlink_callback *cb,
+				struct net_device *ndev,
+				struct net_device *filter_dev, int *idx)
+{
+	struct mv98dx_port *p = netdev_priv(ndev);
+	struct mv98dx_priv *priv = p->priv;
+	struct mv98dx_fdb_dump_ctx dump = {
+		.dev = ndev,
+		.skb = skb,
+		.cb = cb,
+		.idx = *idx,
+	};
+	unsigned int trunk = 0;
+	int i, ret;
+
+	if (p->lag) {
+		for (i = 0; i < MV98DX_FRONT_PORTS; i++)
+			if (priv->ports[i] && priv->ports[i]->lag == p->lag)
+				break;
+		if (i == p->index)
+			trunk = mv98dx_lag_id(priv, p->lag);
+	}
+
+	ret = mv98dx_fdb_dump(priv, p->index, trunk, mv98dx_fdb_dump_one, &dump);
+	*idx = dump.idx;
+	return ret;
+}
+
 static const struct net_device_ops mv98dx_netdev_ops = {
 	.ndo_open		= mv98dx_port_open,
 	.ndo_stop		= mv98dx_port_stop,
@@ -151,6 +246,9 @@ static const struct net_device_ops mv98dx_netdev_ops = {
 	.ndo_get_port_parent_id	= mv98dx_port_parent_id,
 	.ndo_get_phys_port_name	= mv98dx_port_phys_name,
 	.ndo_setup_tc		= mv98dx_port_setup_tc,
+	.ndo_vlan_rx_add_vid	= mv98dx_port_vlan_rx_add_vid,
+	.ndo_vlan_rx_kill_vid	= mv98dx_port_vlan_rx_kill_vid,
+	.ndo_fdb_dump		= mv98dx_port_fdb_dump,
 };
 
 static void mv98dx_port_get_drvinfo(struct net_device *ndev,
@@ -295,7 +393,7 @@ static int mv98dx_port_create(struct mv98dx_priv *priv, struct device_node *np,
 	ndev->min_mtu = ETH_MIN_MTU;
 	ndev->max_mtu = MV98DX_MAX_MTU;
 	ndev->lltx = true;
-	ndev->features |= NETIF_F_HW_TC;
+	ndev->features |= NETIF_F_HW_TC | NETIF_F_HW_VLAN_CTAG_FILTER;
 	ndev->hw_features |= NETIF_F_HW_TC;
 
 	ret = of_get_phy_mode(np, &iface);

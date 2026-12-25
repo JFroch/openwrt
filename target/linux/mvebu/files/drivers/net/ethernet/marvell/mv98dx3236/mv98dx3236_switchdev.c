@@ -39,8 +39,12 @@ static int mv98dx_bridge_join(struct mv98dx_port *p, struct net_device *br,
 	int ret;
 
 	mv98dx_port_bridge_join(p, br);
-	/* replays the VLANs, FDB and MDB entries of the bridge port */
-	ret = switchdev_bridge_port_offload(mv98dx_brport_dev(p), p->ndev, priv,
+	/*
+	 * Replays the VLANs, FDB and MDB entries of the bridge port. The
+	 * context is the port: replayed entries of the bridge itself are
+	 * fanned out to all its ports, and only this one must take them.
+	 */
+	ret = switchdev_bridge_port_offload(mv98dx_brport_dev(p), p->ndev, p,
 					    &priv->switchdev_nb,
 					    &priv->switchdev_blocking_nb,
 					    false, extack);
@@ -54,7 +58,7 @@ static void mv98dx_bridge_unoffload(struct mv98dx_port *p)
 	struct mv98dx_priv *priv = p->priv;
 
 	if (p->bridge)
-		switchdev_bridge_port_unoffload(mv98dx_brport_dev(p), priv,
+		switchdev_bridge_port_unoffload(mv98dx_brport_dev(p), p,
 						&priv->switchdev_nb,
 						&priv->switchdev_blocking_nb);
 }
@@ -188,8 +192,11 @@ static int mv98dx_port_attr_set(struct net_device *dev, const void *ctx,
 {
 	struct mv98dx_port *p = netdev_priv(dev);
 
-	if (ctx && ctx != p->priv)
+	if (ctx && ctx != p)
 		return 0;
+	/* e.g. a member of a bond that is not offloaded */
+	if (!p->bridge)
+		return -EOPNOTSUPP;
 
 	switch (attr->id) {
 	case SWITCHDEV_ATTR_ID_PORT_STP_STATE:
@@ -222,7 +229,7 @@ static int mv98dx_port_obj_add(struct net_device *dev, const void *ctx,
 	const struct switchdev_obj_port_vlan *vlan;
 	const struct switchdev_obj_port_mdb *mdb;
 
-	if ((ctx && ctx != priv) || !p->bridge)
+	if ((ctx && ctx != p) || !p->bridge)
 		return 0;
 
 	switch (obj->id) {
@@ -230,16 +237,17 @@ static int mv98dx_port_obj_add(struct net_device *dev, const void *ctx,
 		vlan = SWITCHDEV_OBJ_PORT_VLAN(obj);
 		/* a VLAN of the bridge itself */
 		if (netif_is_bridge_master(obj->orig_dev)) {
-			mv98dx_host_vlan_set(priv, vlan->vid, true);
+			mv98dx_host_vlan_set(priv, p->index, vlan->vid, true);
 			return 0;
 		}
 		return mv98dx_port_vlan_add(p, vlan->vid, vlan->flags);
 	case SWITCHDEV_OBJ_ID_PORT_MDB:
 		mdb = SWITCHDEV_OBJ_PORT_MDB(obj);
-		return mv98dx_port_mdb_add(priv, p->index, mdb->addr, mdb->vid);
+		return mv98dx_port_mdb_add(priv, p->index, false, mdb->addr,
+					   mdb->vid);
 	case SWITCHDEV_OBJ_ID_HOST_MDB:
 		mdb = SWITCHDEV_OBJ_PORT_MDB(obj);
-		return mv98dx_port_mdb_add(priv, MV98DX_CPU_PORT, mdb->addr,
+		return mv98dx_port_mdb_add(priv, p->index, true, mdb->addr,
 					   mdb->vid);
 	default:
 		return -EOPNOTSUPP;
@@ -254,23 +262,24 @@ static int mv98dx_port_obj_del(struct net_device *dev, const void *ctx,
 	const struct switchdev_obj_port_vlan *vlan;
 	const struct switchdev_obj_port_mdb *mdb;
 
-	if ((ctx && ctx != priv) || !p->bridge)
+	if ((ctx && ctx != p) || !p->bridge)
 		return 0;
 
 	switch (obj->id) {
 	case SWITCHDEV_OBJ_ID_PORT_VLAN:
 		vlan = SWITCHDEV_OBJ_PORT_VLAN(obj);
 		if (netif_is_bridge_master(obj->orig_dev)) {
-			mv98dx_host_vlan_set(priv, vlan->vid, false);
+			mv98dx_host_vlan_set(priv, p->index, vlan->vid, false);
 			return 0;
 		}
 		return mv98dx_port_vlan_del(p, vlan->vid);
 	case SWITCHDEV_OBJ_ID_PORT_MDB:
 		mdb = SWITCHDEV_OBJ_PORT_MDB(obj);
-		return mv98dx_port_mdb_del(priv, p->index, mdb->addr, mdb->vid);
+		return mv98dx_port_mdb_del(priv, p->index, false, mdb->addr,
+					   mdb->vid);
 	case SWITCHDEV_OBJ_ID_HOST_MDB:
 		mdb = SWITCHDEV_OBJ_PORT_MDB(obj);
-		return mv98dx_port_mdb_del(priv, MV98DX_CPU_PORT, mdb->addr,
+		return mv98dx_port_mdb_del(priv, p->index, true, mdb->addr,
 					   mdb->vid);
 	default:
 		return -EOPNOTSUPP;
@@ -364,7 +373,7 @@ static int mv98dx_fdb_event(struct net_device *dev, struct net_device *orig_dev,
 	struct mv98dx_fdb_work *w;
 	int hw_port;
 
-	if ((ctx && ctx != priv) || !p->bridge)
+	if ((ctx && ctx != p) || !p->bridge)
 		return 0;
 
 	if (fdb_info->is_local || orig_dev != dev) {
