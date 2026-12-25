@@ -254,7 +254,6 @@ static void mv98dx_mac_link_down(struct phylink_config *config,
 	mv98dx_stats_poll(priv, p->index);
 
 	if (p->index >= 24) {
-		mv98dx_sfp_link_down(priv, p->index);
 		mv98dx_port_led(priv, p->index, false);
 		return;
 	}
@@ -295,7 +294,6 @@ static void mv98dx_mac_link_up(struct phylink_config *config,
 	if (p->index >= 24) {
 		mv98dx_port_led_10g(priv, p->index, speed == SPEED_10000);
 		mv98dx_port_led(priv, p->index, true);
-		mv98dx_sfp_link_up(priv, p->index, interface);
 		return;
 	}
 

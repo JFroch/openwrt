@@ -587,6 +587,38 @@ static void mv98dx_sfp_tx_kick(struct mv98dx_priv *priv, int port)
 	mv98dx_serdes_tx_cfg(priv, lane, 31, 1, 2, 9);
 }
 
+/*
+ * Receiver settings right after the 10G SERDES init (table values and the
+ * board FFE resistor). Every training starts from them: a training that
+ * starts from the results of a previous one converges elsewhere (seen: DFE
+ * resolution 3 instead of 2, with CRC errors).
+ */
+static void mv98dx_sfp_rx_base_save(struct mv98dx_priv *priv, int port,
+				    int lane)
+{
+	struct mv98dx_pcs *p = &priv->sfp_pcs[port - 24];
+	u32 b = MV98DX_SERDES(lane);
+
+	p->rx_base_g3 = mv98dx_read(priv, b + HPIPE_G1_SETTINGS_3);
+	p->rx_base_g4 = mv98dx_read(priv, b + HPIPE_G1_SETTINGS_4);
+	p->rx_base_al = mv98dx_read(priv, b + HPIPE_CLK_ALIGN90);
+	p->rx_base_dfe = mv98dx_read(priv, b + HPIPE_DFE_REG0);
+	p->rx_base_valid = true;
+}
+
+static void mv98dx_sfp_rx_base_restore(struct mv98dx_priv *priv, int port,
+				       u32 b)
+{
+	struct mv98dx_pcs *p = &priv->sfp_pcs[port - 24];
+
+	if (!p->rx_base_valid)
+		return;
+	mv98dx_write(priv, b + HPIPE_G1_SETTINGS_3, p->rx_base_g3);
+	mv98dx_write(priv, b + HPIPE_G1_SETTINGS_4, p->rx_base_g4);
+	mv98dx_write(priv, b + HPIPE_CLK_ALIGN90, p->rx_base_al);
+	mv98dx_write(priv, b + HPIPE_DFE_REG0, p->rx_base_dfe);
+}
+
 /* (re)initialise SERDES and MAC of an SFP cage for @interface */
 int mv98dx_sfp_port_init(struct mv98dx_priv *priv, int port,
 			 phy_interface_t interface)
@@ -628,7 +660,9 @@ int mv98dx_sfp_port_init(struct mv98dx_priv *priv, int port,
 				   HPIPE_FFE_RES,
 				   FIELD_PREP(HPIPE_FFE_RES,
 					      priv->rx_ffe_res[mac - 24]));
+		mv98dx_sfp_rx_base_save(priv, port, lane);
 	} else {
+		priv->sfp_pcs[idx].rx_base_valid = false;
 		ret = mv98dx_serdes_init(priv, lane, rx_inv, mv98dx_serdes_1g,
 					 ARRAY_SIZE(mv98dx_serdes_1g));
 	}
@@ -644,10 +678,35 @@ int mv98dx_sfp_port_init(struct mv98dx_priv *priv, int port,
 	}
 
 	priv->sfp_iface[idx] = interface;
+	priv->sfp_pcs[idx].rx_trained = false;
+	priv->sfp_pcs[idx].rx_train_tries = 0;
 	set_bit(port, &priv->sfp_up);
 	mv98dx_port_apply_mtu(priv, port);
 
 	return 0;
+}
+
+/*
+ * Clock and data recovery settings that TF-A rx_pre_train() uses for the
+ * training: midpoint thresholds 8 and no midpoint phase offset (the 10G
+ * table has 3/9 and 0x37). Its gain/boost settings (TRX0/1/2 at 0x4cc..
+ * 0x4d8) are not taken over: these registers do not exist on this SERDES
+ * (they read 0 and ignore writes). Off by default, for comparisons.
+ */
+static bool rx_pretrain;
+module_param(rx_pretrain, bool, 0644);
+MODULE_PARM_DESC(rx_pretrain, "use the TF-A CDR settings for the 10G receiver training");
+
+#define HPIPE_CDR_MIDPOINT_THRES	GENMASK(15, 12)	/* CDR_CTRL1/2 */
+#define HPIPE_CDR_MIDPOINT_PHASE_OS	GENMASK(5, 0)	/* CDR_CTRL */
+
+static void mv98dx_sfp_rx_pretrain(struct mv98dx_priv *priv, u32 b)
+{
+	mv98dx_rmw(priv, b + HPIPE_CDR_CTRL1, HPIPE_CDR_MIDPOINT_THRES,
+		   FIELD_PREP(HPIPE_CDR_MIDPOINT_THRES, 8));
+	mv98dx_rmw(priv, b + HPIPE_CDR_CTRL2, HPIPE_CDR_MIDPOINT_THRES,
+		   FIELD_PREP(HPIPE_CDR_MIDPOINT_THRES, 8));
+	mv98dx_rmw(priv, b + HPIPE_CDR_CTRL, HPIPE_CDR_MIDPOINT_PHASE_OS, 0);
 }
 
 /*
@@ -665,6 +724,11 @@ int mv98dx_sfp_rx_train(struct mv98dx_priv *priv, int port, bool apply)
 	if (!test_bit(port, &priv->sfp_up) ||
 	    priv->sfp_iface[port - 24] != PHY_INTERFACE_MODE_10GBASER)
 		return -EOPNOTSUPP;	/* lane registers may hang the bus */
+
+	/* start from the settings of the SERDES init, not a previous run */
+	mv98dx_sfp_rx_base_restore(priv, port, b);
+	if (READ_ONCE(rx_pretrain))
+		mv98dx_sfp_rx_pretrain(priv, b);
 
 	g3 = mv98dx_read(priv, b + HPIPE_G1_SETTINGS_3);
 	g4 = mv98dx_read(priv, b + HPIPE_G1_SETTINGS_4);
@@ -729,6 +793,45 @@ static unsigned int mv98dx_pcs_inband_caps(struct phylink_pcs *pcs,
 	return LINK_INBAND_DISABLE | LINK_INBAND_ENABLE;
 }
 
+/*
+ * Receiver training before a 10GBASE-R link is reported up, so that no
+ * traffic flows while it runs (like the Realtek PCS driver, which
+ * calibrates once a signal is present): the PCS has block lock, the port
+ * is trained once, and phylink only sees the link after that. A failed run
+ * is repeated at the next poll; after MV98DX_RX_TRAIN_TRIES the link comes
+ * up with the fixed settings. Returns true when the link may be reported.
+ */
+static bool rx_train = true;
+module_param(rx_train, bool, 0644);
+MODULE_PARM_DESC(rx_train, "train the 10G SFP+ receivers before link up");
+
+#define MV98DX_RX_TRAIN_TRIES	3
+
+static bool mv98dx_sfp_link_train(struct mv98dx_pcs *p)
+{
+	struct mv98dx_priv *priv = p->priv;
+	int mac = mv98dx_port_to_mac(priv, p->port);
+	int ret;
+
+	if (!READ_ONCE(rx_train)) {
+		p->rx_trained = true;
+		return true;
+	}
+
+	ret = mv98dx_sfp_rx_train(priv, p->port, true);
+	if (ret && ret != -EOPNOTSUPP &&
+	    ++p->rx_train_tries < MV98DX_RX_TRAIN_TRIES)
+		return false;
+	if (ret && ret != -EOPNOTSUPP)
+		dev_warn(priv->dev, "port %d: RX training failed (%d), using the fixed receiver settings\n",
+			 p->port, ret);
+	p->rx_trained = true;
+
+	/* the training may have taken the block lock away for a moment */
+	return !!(mv98dx_read(priv, XLG_BASE(mac) + XLG_MAC_STATUS) &
+		  XLG_MAC_STATUS_LINK);
+}
+
 static void mv98dx_pcs_get_state(struct phylink_pcs *pcs, unsigned int neg_mode,
 				 struct phylink_link_state *state)
 {
@@ -739,8 +842,15 @@ static void mv98dx_pcs_get_state(struct phylink_pcs *pcs, unsigned int neg_mode,
 	if (state->interface == PHY_INTERFACE_MODE_10GBASER) {
 		val = mv98dx_read(p->priv, XLG_BASE(mac) + XLG_MAC_STATUS);
 		state->link = !!(val & XLG_MAC_STATUS_LINK);
-		if (!state->link)
+		if (!state->link) {
+			p->rx_trained = false;
+			p->rx_train_tries = 0;
 			goto no_link;
+		}
+		if (!p->rx_trained && !mv98dx_sfp_link_train(p)) {
+			state->link = false;	/* again at the next poll */
+			goto no_link;
+		}
 		state->speed = SPEED_10000;
 		state->duplex = DUPLEX_FULL;
 		return;
@@ -812,62 +922,6 @@ static const struct phylink_pcs_ops mv98dx_pcs_ops = {
 	.pcs_an_restart = mv98dx_pcs_an_restart,
 };
 
-/*
- * Receiver training on every 10GBASE-R link up: the fixed FFE values
- * (vendor default, board table) fit one link partner but not every module
- * and fibre. Train shortly after the link came up, use the trained FFE/DFE
- * values, retry a few times and keep the current values if it fails.
- */
-static bool rx_train = true;
-module_param(rx_train, bool, 0644);
-MODULE_PARM_DESC(rx_train, "train the 10G SFP+ receivers on link up");
-
-#define MV98DX_RX_TRAIN_DELAY	msecs_to_jiffies(100)
-#define MV98DX_RX_TRAIN_RETRY	msecs_to_jiffies(500)
-#define MV98DX_RX_TRAIN_TRIES	3
-
-static void mv98dx_sfp_rx_train_work(struct work_struct *work)
-{
-	struct mv98dx_pcs *p = container_of(to_delayed_work(work),
-					    struct mv98dx_pcs, rx_train);
-	struct mv98dx_priv *priv = p->priv;
-	int ret;
-
-	ret = mv98dx_sfp_rx_train(priv, p->port, true);
-	if (!ret || ret == -EOPNOTSUPP)
-		return;
-	if (++p->rx_train_tries < MV98DX_RX_TRAIN_TRIES) {
-		schedule_delayed_work(&p->rx_train, MV98DX_RX_TRAIN_RETRY);
-		return;
-	}
-	dev_warn(priv->dev, "port %d: RX training failed (%d), keeping the fixed receiver settings\n",
-		 p->port, ret);
-}
-
-void mv98dx_sfp_link_up(struct mv98dx_priv *priv, int port,
-			phy_interface_t interface)
-{
-	struct mv98dx_pcs *p = &priv->sfp_pcs[port - 24];
-
-	if (!READ_ONCE(rx_train) || interface != PHY_INTERFACE_MODE_10GBASER)
-		return;
-	p->rx_train_tries = 0;
-	mod_delayed_work(system_wq, &p->rx_train, MV98DX_RX_TRAIN_DELAY);
-}
-
-void mv98dx_sfp_link_down(struct mv98dx_priv *priv, int port)
-{
-	cancel_delayed_work_sync(&priv->sfp_pcs[port - 24].rx_train);
-}
-
-void mv98dx_sfp_stop(struct mv98dx_priv *priv)
-{
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(priv->sfp_pcs); i++)
-		cancel_delayed_work_sync(&priv->sfp_pcs[i].rx_train);
-}
-
 void mv98dx_sfp_pcs_setup(struct mv98dx_priv *priv)
 {
 	int i;
@@ -879,6 +933,5 @@ void mv98dx_sfp_pcs_setup(struct mv98dx_priv *priv)
 		p->port = 24 + i;
 		p->pcs.ops = &mv98dx_pcs_ops;
 		p->pcs.poll = true;
-		INIT_DELAYED_WORK(&p->rx_train, mv98dx_sfp_rx_train_work);
 	}
 }

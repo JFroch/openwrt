@@ -548,9 +548,12 @@ struct mv98dx_pcs {
 	struct phylink_pcs pcs;
 	struct mv98dx_priv *priv;
 	int port;
-	/* receiver training after a 10GBASE-R link up, see mv98dx_sfp.c */
-	struct delayed_work rx_train;
+	/* 10GBASE-R receiver training before the link is reported up */
+	bool rx_trained;
 	unsigned int rx_train_tries;
+	/* receiver settings after the SERDES init: start of every training */
+	bool rx_base_valid;
+	u32 rx_base_g3, rx_base_g4, rx_base_al, rx_base_dfe;
 };
 
 /*
@@ -751,10 +754,6 @@ int mv98dx_fdb_dump(struct mv98dx_priv *priv, int port, unsigned int trunk,
 
 void mv98dx_sfp_pcs_setup(struct mv98dx_priv *priv);
 int mv98dx_sfp_rx_train(struct mv98dx_priv *priv, int port, bool apply);
-void mv98dx_sfp_link_up(struct mv98dx_priv *priv, int port,
-			phy_interface_t interface);
-void mv98dx_sfp_link_down(struct mv98dx_priv *priv, int port);
-void mv98dx_sfp_stop(struct mv98dx_priv *priv);
 void mv98dx_debugfs_init(struct mv98dx_priv *priv);
 void mv98dx_debugfs_exit(struct mv98dx_priv *priv);
 int mv98dx_sfp_port_init(struct mv98dx_priv *priv, int port,
