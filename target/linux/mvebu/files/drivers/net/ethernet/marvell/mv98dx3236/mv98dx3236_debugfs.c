@@ -3,7 +3,9 @@
  * Marvell Prestera 98DX3236 - register access for debugging
  *
  * /sys/kernel/debug/mv98dx3236/reg: write "ADDR" or "ADDR VALUE" (hex),
- * then read "ADDR VALUE" back from the same open file. Accesses outside the
+ * then read "ADDR VALUE" back from the same open file, e.g.
+ * exec 3<>reg; echo ADDR >&3; head -n1 <&3. A read returns one line and
+ * then end of file until the next write. Accesses outside the
  * MG unit go through the shared address completion register, so userspace
  * must not map the window itself while the driver runs: both sides would
  * redirect each other's accesses to a wrong unit.
@@ -21,6 +23,8 @@
 struct mv98dx_dbg {
 	struct mv98dx_priv *priv;
 	u32 addr;
+	char line[24];		/* "ADDR VALUE\n" of the current read */
+	int len;
 };
 
 static int mv98dx_dbg_open(struct inode *inode, struct file *file)
@@ -60,6 +64,8 @@ static ssize_t mv98dx_dbg_write(struct file *file, const char __user *ubuf,
 	d->addr = addr;
 	if (n == 2)
 		mv98dx_write(d->priv, addr, val);
+	/* the next read returns the new register */
+	*ppos = 0;
 	return count;
 }
 
@@ -67,19 +73,12 @@ static ssize_t mv98dx_dbg_read(struct file *file, char __user *ubuf,
 			       size_t count, loff_t *ppos)
 {
 	struct mv98dx_dbg *d = file->private_data;
-	char buf[24];
-	int n;
 
-	if (*ppos)
-		return 0;
-	n = scnprintf(buf, sizeof(buf), "%08x %08x\n", d->addr,
-		      mv98dx_read(d->priv, d->addr));
-	if (count < n)
-		return -EINVAL;
-	if (copy_to_user(ubuf, buf, n))
-		return -EFAULT;
-	/* stay at offset 0: write/read pairs may repeat on one open file */
-	return n;
+	/* one register read per line, also for byte-wise readers */
+	if (!*ppos)
+		d->len = scnprintf(d->line, sizeof(d->line), "%08x %08x\n",
+				   d->addr, mv98dx_read(d->priv, d->addr));
+	return simple_read_from_buffer(ubuf, count, ppos, d->line, d->len);
 }
 
 static const struct file_operations mv98dx_dbg_fops = {
