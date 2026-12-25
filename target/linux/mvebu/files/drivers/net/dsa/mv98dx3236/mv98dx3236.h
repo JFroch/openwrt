@@ -536,6 +536,12 @@ struct mv98dx_pcs {
 	struct phylink_pcs pcs;
 	struct mv98dx_priv *priv;
 	int port;
+	/* 10GBASE-R receiver training before the link is reported up */
+	bool rx_trained;
+	unsigned int rx_train_tries;
+	/* receiver settings after the SERDES init: start of every training */
+	bool rx_base_valid;
+	u32 rx_base_g3, rx_base_g4, rx_base_al, rx_base_dfe;
 };
 
 /*
