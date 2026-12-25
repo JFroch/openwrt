@@ -812,6 +812,62 @@ static const struct phylink_pcs_ops mv98dx_pcs_ops = {
 	.pcs_an_restart = mv98dx_pcs_an_restart,
 };
 
+/*
+ * Receiver training on every 10GBASE-R link up: the fixed FFE values
+ * (vendor default, board table) fit one link partner but not every module
+ * and fibre. Train shortly after the link came up, use the trained FFE/DFE
+ * values, retry a few times and keep the current values if it fails.
+ */
+static bool rx_train = true;
+module_param(rx_train, bool, 0644);
+MODULE_PARM_DESC(rx_train, "train the 10G SFP+ receivers on link up");
+
+#define MV98DX_RX_TRAIN_DELAY	msecs_to_jiffies(100)
+#define MV98DX_RX_TRAIN_RETRY	msecs_to_jiffies(500)
+#define MV98DX_RX_TRAIN_TRIES	3
+
+static void mv98dx_sfp_rx_train_work(struct work_struct *work)
+{
+	struct mv98dx_pcs *p = container_of(to_delayed_work(work),
+					    struct mv98dx_pcs, rx_train);
+	struct mv98dx_priv *priv = p->priv;
+	int ret;
+
+	ret = mv98dx_sfp_rx_train(priv, p->port, true);
+	if (!ret || ret == -EOPNOTSUPP)
+		return;
+	if (++p->rx_train_tries < MV98DX_RX_TRAIN_TRIES) {
+		schedule_delayed_work(&p->rx_train, MV98DX_RX_TRAIN_RETRY);
+		return;
+	}
+	dev_warn(priv->dev, "port %d: RX training failed (%d), keeping the fixed receiver settings\n",
+		 p->port, ret);
+}
+
+void mv98dx_sfp_link_up(struct mv98dx_priv *priv, int port,
+			phy_interface_t interface)
+{
+	struct mv98dx_pcs *p = &priv->sfp_pcs[port - 24];
+
+	if (!READ_ONCE(rx_train) || interface != PHY_INTERFACE_MODE_10GBASER)
+		return;
+	p->rx_train_tries = 0;
+	mod_delayed_work(system_wq, &p->rx_train, MV98DX_RX_TRAIN_DELAY);
+}
+
+void mv98dx_sfp_link_down(struct mv98dx_priv *priv, int port)
+{
+	cancel_delayed_work_sync(&priv->sfp_pcs[port - 24].rx_train);
+}
+
+void mv98dx_sfp_stop(struct mv98dx_priv *priv)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(priv->sfp_pcs); i++)
+		cancel_delayed_work_sync(&priv->sfp_pcs[i].rx_train);
+}
+
 void mv98dx_sfp_pcs_setup(struct mv98dx_priv *priv)
 {
 	int i;
@@ -823,5 +879,6 @@ void mv98dx_sfp_pcs_setup(struct mv98dx_priv *priv)
 		p->port = 24 + i;
 		p->pcs.ops = &mv98dx_pcs_ops;
 		p->pcs.poll = true;
+		INIT_DELAYED_WORK(&p->rx_train, mv98dx_sfp_rx_train_work);
 	}
 }

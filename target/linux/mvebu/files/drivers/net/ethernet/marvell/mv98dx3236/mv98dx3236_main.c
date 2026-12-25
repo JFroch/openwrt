@@ -952,6 +952,7 @@ void mv98dx_hw_teardown(struct mv98dx_priv *priv)
 	}
 	mv98dx_tcam_cleanup(priv);
 	mv98dx_debugfs_exit(priv);
+	mv98dx_sfp_stop(priv);
 	mv98dx_led_stop(priv);
 	mv98dx_fdb_stop(priv);
 }
